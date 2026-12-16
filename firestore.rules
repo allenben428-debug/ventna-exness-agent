@@ -1,0 +1,574 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default-Deny Catch-All)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Startup connectivity check document
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // 3. Entity Validation Helpers (Blueprint Synchronicity)
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'exnessAccountId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'exnessAccountId', 'createdAt', 'updatedAt'])
+        && data.uid is string && isValidId(data.uid) && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.role == 'operator'
+        && data.exnessAccountId is string && data.exnessAccountId.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTradingSettings(data) {
+      return data.keys().hasAll([
+        'ownerId', 'tradingFrequency', 'dynamicLotSizing', 'simultaneousOrdersCount',
+        'referenceCapitalUsd', 'referenceLotSize', 'maxBasketExposureLots',
+        'maxMarginUtilizationPct', 'maxDailyDrawdownPct', 'basketTakeProfitUsd',
+        'basketMaxLossUsd', 'basketTrailingActivationUsd', 'basketTrailingDistanceUsd',
+        'breakevenLockBufferUsd', 'studyCooldownSec', 'minProfitBeforeCloseUsd',
+        'neverCloseAtLoss', 'enableTrendHold', 'volatilityNewsGuard',
+        'enableBasketProfitClosing', 'enableBasketTrailing', 'enableBasketBreakeven',
+        'closeOnAnyProfit', 'dynamicBasketPlSl', 'maxSpreadPoints',
+        'minSignalConfidence', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'tradingFrequency', 'dynamicLotSizing', 'simultaneousOrdersCount',
+        'referenceCapitalUsd', 'referenceLotSize', 'maxBasketExposureLots',
+        'maxMarginUtilizationPct', 'maxDailyDrawdownPct', 'basketTakeProfitUsd',
+        'basketMaxLossUsd', 'basketTrailingActivationUsd', 'basketTrailingDistanceUsd',
+        'breakevenLockBufferUsd', 'studyCooldownSec', 'minProfitBeforeCloseUsd',
+        'neverCloseAtLoss', 'enableTrendHold', 'volatilityNewsGuard',
+        'enableBasketProfitClosing', 'enableBasketTrailing', 'enableBasketBreakeven',
+        'closeOnAnyProfit', 'dynamicBasketPlSl', 'maxSpreadPoints',
+        'minSignalConfidence', 'createdAt', 'updatedAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.tradingFrequency in ['SELECTIVE', 'ACTIVE', 'AGGRESSIVE']
+        && data.dynamicLotSizing is bool
+        && data.simultaneousOrdersCount is number && data.simultaneousOrdersCount >= 1 && data.simultaneousOrdersCount <= 15
+        && data.referenceCapitalUsd is number && data.referenceCapitalUsd >= 1 && data.referenceCapitalUsd <= 10000
+        && data.referenceLotSize is number && data.referenceLotSize >= 0.001 && data.referenceLotSize <= 10
+        && data.maxBasketExposureLots is number && data.maxBasketExposureLots >= 0.01 && data.maxBasketExposureLots <= 50
+        && data.maxMarginUtilizationPct is number && data.maxMarginUtilizationPct >= 5 && data.maxMarginUtilizationPct <= 98
+        && data.maxDailyDrawdownPct is number && data.maxDailyDrawdownPct >= 0.5 && data.maxDailyDrawdownPct <= 15
+        && data.basketTakeProfitUsd is number && data.basketTakeProfitUsd >= 1 && data.basketTakeProfitUsd <= 5000
+        && data.basketMaxLossUsd is number && data.basketMaxLossUsd >= 1 && data.basketMaxLossUsd <= 5000
+        && data.basketTrailingActivationUsd is number && data.basketTrailingActivationUsd >= 1 && data.basketTrailingActivationUsd <= 2000
+        && data.basketTrailingDistanceUsd is number && data.basketTrailingDistanceUsd >= 0.5 && data.basketTrailingDistanceUsd <= 500
+        && data.breakevenLockBufferUsd is number && data.breakevenLockBufferUsd >= 0.1 && data.breakevenLockBufferUsd <= 500
+        && data.studyCooldownSec is number && data.studyCooldownSec >= 0 && data.studyCooldownSec <= 120
+        && data.minProfitBeforeCloseUsd is number && data.minProfitBeforeCloseUsd >= 0 && data.minProfitBeforeCloseUsd <= 500
+        && data.neverCloseAtLoss is bool
+        && data.enableTrendHold is bool
+        && data.volatilityNewsGuard is bool
+        && data.enableBasketProfitClosing is bool
+        && data.enableBasketTrailing is bool
+        && data.enableBasketBreakeven is bool
+        && data.closeOnAnyProfit is bool
+        && data.dynamicBasketPlSl is bool
+        && data.maxSpreadPoints is number && data.maxSpreadPoints >= 10 && data.maxSpreadPoints <= 250
+        && data.minSignalConfidence is number && data.minSignalConfidence >= 40 && data.minSignalConfidence <= 95
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentState(data) {
+      return data.keys().hasAll([
+        'ownerId', 'workerId', 'mode', 'state', 'autonomousRunning', 'newEntriesPaused',
+        'activeDirection', 'directionLockStatus', 'basketId', 'basketNetProfit',
+        'basketPeakProfit', 'openPositionsCount', 'exnessConnected', 'wsConnected',
+        'marketSource', 'lastBid', 'lastAsk', 'spreadPoints', 'lastExecutionEvent',
+        'decisionAction', 'decisionConfidence', 'gateStatusLabel', 'gateAuthorized',
+        'trendRegime', 'candleType', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'workerId', 'mode', 'state', 'autonomousRunning', 'newEntriesPaused',
+        'activeDirection', 'directionLockStatus', 'basketId', 'basketNetProfit',
+        'basketPeakProfit', 'openPositionsCount', 'exnessConnected', 'wsConnected',
+        'marketSource', 'lastBid', 'lastAsk', 'spreadPoints', 'lastExecutionEvent',
+        'decisionAction', 'decisionConfidence', 'gateStatusLabel', 'gateAuthorized',
+        'trendRegime', 'candleType', 'createdAt', 'updatedAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.workerId is string && data.workerId.size() >= 1 && data.workerId.size() <= 64
+        && data.mode in ['DEMO_SANDBOX', 'EXNESS_API']
+        && data.state is string && data.state.size() >= 1 && data.state.size() <= 48
+        && data.autonomousRunning is bool
+        && data.newEntriesPaused is bool
+        && data.activeDirection in ['BUY', 'SELL', 'FLAT']
+        && data.directionLockStatus in ['LOCKED', 'UNLOCKED']
+        && data.basketId is string && data.basketId.size() <= 64
+        && data.basketNetProfit is number
+        && data.basketPeakProfit is number
+        && data.openPositionsCount is number && data.openPositionsCount >= 0 && data.openPositionsCount <= 100
+        && data.exnessConnected is bool
+        && data.wsConnected is bool
+        && data.marketSource is string && data.marketSource.size() <= 160
+        && data.lastBid is number && data.lastBid >= 0
+        && data.lastAsk is number && data.lastAsk >= 0
+        && data.spreadPoints is number && data.spreadPoints >= 0
+        && data.lastExecutionEvent is string && data.lastExecutionEvent.size() <= 400
+        && data.decisionAction in ['BUY', 'SELL', 'HOLD']
+        && data.decisionConfidence is number && data.decisionConfidence >= 0 && data.decisionConfidence <= 100
+        && data.gateStatusLabel is string && data.gateStatusLabel.size() >= 1 && data.gateStatusLabel.size() <= 48
+        && data.gateAuthorized is bool
+        && data.trendRegime in ['UPTREND', 'DOWNTREND', 'RANGE']
+        && data.candleType is string && data.candleType.size() >= 1 && data.candleType.size() <= 32
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOpenPosition(data) {
+      return data.keys().hasAll([
+        'ownerId', 'executionId', 'brokerOrderId', 'basketId', 'symbol', 'direction',
+        'volume', 'entryPrice', 'currentPrice', 'stopLoss', 'takeProfit',
+        'floatingProfit', 'netProfit', 'status', 'setupType', 'entryTimestamp',
+        'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'executionId', 'brokerOrderId', 'basketId', 'symbol', 'direction',
+        'volume', 'entryPrice', 'currentPrice', 'stopLoss', 'takeProfit',
+        'floatingProfit', 'netProfit', 'status', 'setupType', 'entryTimestamp',
+        'createdAt', 'updatedAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.executionId is string && data.executionId.size() >= 1 && data.executionId.size() <= 64
+        && data.brokerOrderId is string && data.brokerOrderId.size() <= 64
+        && data.basketId is string && data.basketId.size() >= 1 && data.basketId.size() <= 64
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 24
+        && data.direction in ['BUY', 'SELL']
+        && data.volume is number && data.volume > 0 && data.volume <= 100
+        && data.entryPrice is number && data.entryPrice >= 0
+        && data.currentPrice is number && data.currentPrice >= 0
+        && data.stopLoss is number && data.stopLoss >= 0
+        && data.takeProfit is number && data.takeProfit >= 0
+        && data.floatingProfit is number
+        && data.netProfit is number
+        && data.status in ['PENDING', 'OPEN', 'MODIFYING', 'CLOSING']
+        && data.setupType is string && data.setupType.size() <= 64
+        && data.entryTimestamp is number && data.entryTimestamp > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTradeHistory(data) {
+      return data.keys().hasAll([
+        'ownerId', 'executionId', 'brokerOrderId', 'basketId', 'symbol', 'direction',
+        'volume', 'entryPrice', 'exitPrice', 'realizedProfit', 'commission', 'swap',
+        'closeReason', 'entryTimestamp', 'closedAt', 'status', 'createdAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'executionId', 'brokerOrderId', 'basketId', 'symbol', 'direction',
+        'volume', 'entryPrice', 'exitPrice', 'realizedProfit', 'commission', 'swap',
+        'closeReason', 'entryTimestamp', 'closedAt', 'status', 'createdAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.executionId is string && data.executionId.size() >= 1 && data.executionId.size() <= 64
+        && data.brokerOrderId is string && data.brokerOrderId.size() <= 64
+        && data.basketId is string && data.basketId.size() >= 1 && data.basketId.size() <= 64
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 24
+        && data.direction in ['BUY', 'SELL']
+        && data.volume is number && data.volume > 0 && data.volume <= 100
+        && data.entryPrice is number && data.entryPrice >= 0
+        && data.exitPrice is number && data.exitPrice >= 0
+        && data.realizedProfit is number
+        && data.commission is number
+        && data.swap is number
+        && data.closeReason is string && data.closeReason.size() <= 300
+        && data.entryTimestamp is number && data.entryTimestamp > 0
+        && data.closedAt is number && data.closedAt > 0
+        && data.status == 'CLOSED'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMarketAnalysis(data) {
+      return data.keys().hasAll([
+        'ownerId', 'symbol', 'digits', 'bid', 'ask', 'spreadPoints', 'macroDirection',
+        'structureConfirmation', 'setupConfirmation', 'executionTrigger', 'trendState',
+        'confluenceScore', 'signalDirection', 'signalConfidence', 'setupType',
+        'structuralInvalidationLevel', 'inAbnormalVolatility', 'summary',
+        'candleType', 'trendRegime', 'velocityShort', 'accelerationCondition',
+        'bullishTickRatio', 'bearishTickRatio', 'buyAlignment', 'sellAlignment',
+        'decisionAction', 'decisionConfidence', 'decisionSource', 'gateAuthorized',
+        'gateStatusLabel', 'rejectionSummary', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'symbol', 'digits', 'bid', 'ask', 'spreadPoints', 'macroDirection',
+        'structureConfirmation', 'setupConfirmation', 'executionTrigger', 'trendState',
+        'confluenceScore', 'signalDirection', 'signalConfidence', 'setupType',
+        'structuralInvalidationLevel', 'inAbnormalVolatility', 'summary',
+        'candleType', 'trendRegime', 'velocityShort', 'accelerationCondition',
+        'bullishTickRatio', 'bearishTickRatio', 'buyAlignment', 'sellAlignment',
+        'decisionAction', 'decisionConfidence', 'decisionSource', 'gateAuthorized',
+        'gateStatusLabel', 'rejectionSummary', 'createdAt', 'updatedAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 24
+        && data.digits is number && data.digits >= 0 && data.digits <= 8
+        && data.bid is number && data.bid >= 0
+        && data.ask is number && data.ask >= 0
+        && data.spreadPoints is number && data.spreadPoints >= 0
+        && data.macroDirection is string && data.macroDirection.size() <= 24
+        && data.structureConfirmation is string && data.structureConfirmation.size() <= 24
+        && data.setupConfirmation is string && data.setupConfirmation.size() <= 24
+        && data.executionTrigger is string && data.executionTrigger.size() <= 24
+        && data.trendState is string && data.trendState.size() <= 32
+        && data.confluenceScore is number && data.confluenceScore >= -100 && data.confluenceScore <= 100
+        && data.signalDirection in ['BUY', 'SELL', 'HOLD']
+        && data.signalConfidence is number && data.signalConfidence >= 0 && data.signalConfidence <= 100
+        && data.setupType is string && data.setupType.size() <= 48
+        && data.structuralInvalidationLevel is number
+        && data.inAbnormalVolatility is bool
+        && data.summary is string && data.summary.size() <= 400
+        && data.candleType is string && data.candleType.size() >= 1 && data.candleType.size() <= 32
+        && data.trendRegime in ['UPTREND', 'DOWNTREND', 'RANGE']
+        && data.velocityShort is number
+        && data.accelerationCondition is string && data.accelerationCondition.size() >= 1 && data.accelerationCondition.size() <= 32
+        && data.bullishTickRatio is number && data.bullishTickRatio >= 0 && data.bullishTickRatio <= 1
+        && data.bearishTickRatio is number && data.bearishTickRatio >= 0 && data.bearishTickRatio <= 1
+        && data.buyAlignment is number && data.buyAlignment >= 0 && data.buyAlignment <= 100
+        && data.sellAlignment is number && data.sellAlignment >= 0 && data.sellAlignment <= 100
+        && data.decisionAction in ['BUY', 'SELL', 'HOLD']
+        && data.decisionConfidence is number && data.decisionConfidence >= 0 && data.decisionConfidence <= 100
+        && data.decisionSource is string && data.decisionSource.size() >= 1 && data.decisionSource.size() <= 32
+        && data.gateAuthorized is bool
+        && data.gateStatusLabel is string && data.gateStatusLabel.size() >= 1 && data.gateStatusLabel.size() <= 48
+        && data.rejectionSummary is string && data.rejectionSummary.size() <= 400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExecutionLog(data) {
+      return data.keys().hasAll([
+        'ownerId', 'logId', 'level', 'category', 'message', 'details', 'eventTimestamp', 'createdAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'logId', 'level', 'category', 'message', 'details', 'eventTimestamp', 'createdAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.logId is string && data.logId.size() >= 1 && data.logId.size() <= 64
+        && data.level in ['INFO', 'WARN', 'ERROR', 'EXECUTION']
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 64
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.details is string && data.details.size() <= 500
+        && data.eventTimestamp is number && data.eventTimestamp > 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidRiskMonitor(data) {
+      return data.keys().hasAll([
+        'ownerId', 'accountId', 'isDemo', 'balance', 'equity', 'freeMargin',
+        'usedMargin', 'marginLevel', 'dailyStartEquity', 'dailyDrawdownPct',
+        'dailyDrawdownBreached', 'dailyProfit', 'totalRealizedProfit', 'winRatePct',
+        'lotPerOrder', 'totalBasketVolume', 'safeToExecuteBatch', 'emergencyReason',
+        'profitFactor', 'falseEntryRatePct', 'rejectedSignalRatePct',
+        'avgSlippagePoints', 'avgExecutionLatencyMs', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'accountId', 'isDemo', 'balance', 'equity', 'freeMargin',
+        'usedMargin', 'marginLevel', 'dailyStartEquity', 'dailyDrawdownPct',
+        'dailyDrawdownBreached', 'dailyProfit', 'totalRealizedProfit', 'winRatePct',
+        'lotPerOrder', 'totalBasketVolume', 'safeToExecuteBatch', 'emergencyReason',
+        'profitFactor', 'falseEntryRatePct', 'rejectedSignalRatePct',
+        'avgSlippagePoints', 'avgExecutionLatencyMs', 'createdAt', 'updatedAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.accountId is string && data.accountId.size() >= 1 && data.accountId.size() <= 64
+        && data.isDemo is bool
+        && data.balance is number
+        && data.equity is number
+        && data.freeMargin is number
+        && data.usedMargin is number
+        && data.marginLevel is number
+        && data.dailyStartEquity is number
+        && data.dailyDrawdownPct is number
+        && data.dailyDrawdownBreached is bool
+        && data.dailyProfit is number
+        && data.totalRealizedProfit is number
+        && data.winRatePct is number && data.winRatePct >= 0 && data.winRatePct <= 100
+        && data.lotPerOrder is number && data.lotPerOrder >= 0
+        && data.totalBasketVolume is number && data.totalBasketVolume >= 0
+        && data.safeToExecuteBatch is bool
+        && data.emergencyReason is string && data.emergencyReason.size() <= 300
+        && data.profitFactor is number && data.profitFactor >= 0
+        && data.falseEntryRatePct is number && data.falseEntryRatePct >= 0 && data.falseEntryRatePct <= 100
+        && data.rejectedSignalRatePct is number && data.rejectedSignalRatePct >= 0 && data.rejectedSignalRatePct <= 100
+        && data.avgSlippagePoints is number && data.avgSlippagePoints >= 0
+        && data.avgExecutionLatencyMs is number && data.avgExecutionLatencyMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSystemEvent(data) {
+      return data.keys().hasAll([
+        'ownerId', 'eventId', 'fromState', 'toState', 'reason', 'eventTimestamp', 'createdAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'eventId', 'fromState', 'toState', 'reason', 'eventTimestamp', 'createdAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.eventId is string && data.eventId.size() >= 1 && data.eventId.size() <= 64
+        && data.fromState is string && data.fromState.size() >= 1 && data.fromState.size() <= 48
+        && data.toState is string && data.toState.size() >= 1 && data.toState.size() <= 48
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 500
+        && data.eventTimestamp is number && data.eventTimestamp > 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSignalHistory(data) {
+      return data.keys().hasAll([
+        'ownerId', 'signalId', 'symbol', 'direction', 'setupType', 'candleType',
+        'trendRegime', 'velocityShort', 'accelerationCondition', 'bullishTickRatio',
+        'bearishTickRatio', 'buyAlignment', 'sellAlignment', 'decisionAction',
+        'decisionConfidence', 'decisionSource', 'gateAuthorized', 'statusLabel',
+        'rejectionSummary', 'executed', 'eventTimestamp', 'createdAt'
+      ])
+        && data.keys().hasOnly([
+        'ownerId', 'signalId', 'symbol', 'direction', 'setupType', 'candleType',
+        'trendRegime', 'velocityShort', 'accelerationCondition', 'bullishTickRatio',
+        'bearishTickRatio', 'buyAlignment', 'sellAlignment', 'decisionAction',
+        'decisionConfidence', 'decisionSource', 'gateAuthorized', 'statusLabel',
+        'rejectionSummary', 'executed', 'eventTimestamp', 'createdAt'
+      ])
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.signalId is string && data.signalId.size() >= 1 && data.signalId.size() <= 64
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 24
+        && data.direction in ['BUY', 'SELL', 'HOLD']
+        && data.setupType is string && data.setupType.size() <= 48
+        && data.candleType is string && data.candleType.size() >= 1 && data.candleType.size() <= 32
+        && data.trendRegime in ['UPTREND', 'DOWNTREND', 'RANGE']
+        && data.velocityShort is number
+        && data.accelerationCondition is string && data.accelerationCondition.size() >= 1 && data.accelerationCondition.size() <= 32
+        && data.bullishTickRatio is number && data.bullishTickRatio >= 0 && data.bullishTickRatio <= 1
+        && data.bearishTickRatio is number && data.bearishTickRatio >= 0 && data.bearishTickRatio <= 1
+        && data.buyAlignment is number && data.buyAlignment >= 0 && data.buyAlignment <= 100
+        && data.sellAlignment is number && data.sellAlignment >= 0 && data.sellAlignment <= 100
+        && data.decisionAction in ['BUY', 'SELL', 'HOLD']
+        && data.decisionConfidence is number && data.decisionConfidence >= 0 && data.decisionConfidence <= 100
+        && data.decisionSource is string && data.decisionSource.size() >= 1 && data.decisionSource.size() <= 32
+        && data.gateAuthorized is bool
+        && data.statusLabel is string && data.statusLabel.size() >= 1 && data.statusLabel.size() <= 48
+        && data.rejectionSummary is string && data.rejectionSummary.size() <= 400
+        && data.executed is bool
+        && data.eventTimestamp is number && data.eventTimestamp > 0
+        && data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // Collection 1: users (PII isolated to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId)
+        && isValidUser(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && isOwner(userId)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'displayName', 'photoURL', 'exnessAccountId', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Collection 2: trading_settings
+    match /trading_settings/{settingId} {
+      allow get: if isValidId(settingId) && isSignedIn() && (isOwner(settingId) || existing().ownerId == request.auth.uid);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(settingId) && isOwner(settingId)
+        && isValidTradingSettings(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(settingId) && isOwner(settingId)
+        && isValidTradingSettings(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'tradingFrequency', 'dynamicLotSizing', 'simultaneousOrdersCount',
+          'referenceCapitalUsd', 'referenceLotSize', 'maxBasketExposureLots',
+          'maxMarginUtilizationPct', 'maxDailyDrawdownPct', 'basketTakeProfitUsd',
+          'basketMaxLossUsd', 'basketTrailingActivationUsd', 'basketTrailingDistanceUsd',
+          'breakevenLockBufferUsd', 'studyCooldownSec', 'minProfitBeforeCloseUsd',
+          'neverCloseAtLoss', 'enableTrendHold', 'volatilityNewsGuard',
+          'enableBasketProfitClosing', 'enableBasketTrailing', 'enableBasketBreakeven',
+          'closeOnAnyProfit', 'dynamicBasketPlSl', 'maxSpreadPoints',
+          'minSignalConfidence', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Collection 3: agent_state
+    match /agent_state/{stateId} {
+      allow get: if isValidId(stateId) && isSignedIn() && (isOwner(stateId) || existing().ownerId == request.auth.uid);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(stateId) && isOwner(stateId)
+        && isValidAgentState(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(stateId) && isOwner(stateId)
+        && isValidAgentState(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'workerId', 'mode', 'state', 'autonomousRunning', 'newEntriesPaused',
+          'activeDirection', 'directionLockStatus', 'basketId', 'basketNetProfit',
+          'basketPeakProfit', 'openPositionsCount', 'exnessConnected', 'wsConnected',
+          'marketSource', 'lastBid', 'lastAsk', 'spreadPoints', 'lastExecutionEvent',
+          'decisionAction', 'decisionConfidence', 'gateStatusLabel', 'gateAuthorized',
+          'trendRegime', 'candleType', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Collection 4: open_positions
+    match /open_positions/{positionId} {
+      allow get: if isValidId(positionId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(positionId)
+        && isValidOpenPosition(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(positionId) && existing().ownerId == request.auth.uid
+        && isValidOpenPosition(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().executionId == existing().executionId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'brokerOrderId', 'basketId', 'currentPrice', 'stopLoss', 'takeProfit',
+          'floatingProfit', 'netProfit', 'status', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(positionId) && existing().ownerId == request.auth.uid;
+    }
+
+    // Collection 5: trade_history (Immutable once CLOSED)
+    match /trade_history/{tradeId} {
+      allow get: if isValidId(tradeId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(tradeId)
+        && isValidTradeHistory(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Collection 6: market_analysis
+    match /market_analysis/{analysisId} {
+      allow get: if isValidId(analysisId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(analysisId)
+        && isValidMarketAnalysis(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(analysisId) && existing().ownerId == request.auth.uid
+        && isValidMarketAnalysis(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().symbol == existing().symbol
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'digits', 'bid', 'ask', 'spreadPoints', 'macroDirection',
+          'structureConfirmation', 'setupConfirmation', 'executionTrigger', 'trendState',
+          'confluenceScore', 'signalDirection', 'signalConfidence', 'setupType',
+          'structuralInvalidationLevel', 'inAbnormalVolatility', 'summary',
+          'candleType', 'trendRegime', 'velocityShort', 'accelerationCondition',
+          'bullishTickRatio', 'bearishTickRatio', 'buyAlignment', 'sellAlignment',
+          'decisionAction', 'decisionConfidence', 'decisionSource', 'gateAuthorized',
+          'gateStatusLabel', 'rejectionSummary', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Collection 7: execution_logs (Immutable audit stream)
+    match /execution_logs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(logId)
+        && isValidExecutionLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Collection 8: risk_monitor
+    match /risk_monitor/{monitorId} {
+      allow get: if isValidId(monitorId) && isSignedIn() && (isOwner(monitorId) || existing().ownerId == request.auth.uid);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(monitorId) && isOwner(monitorId)
+        && isValidRiskMonitor(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(monitorId) && isOwner(monitorId)
+        && isValidRiskMonitor(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'accountId', 'isDemo', 'balance', 'equity', 'freeMargin', 'usedMargin',
+          'marginLevel', 'dailyStartEquity', 'dailyDrawdownPct', 'dailyDrawdownBreached',
+          'dailyProfit', 'totalRealizedProfit', 'winRatePct', 'lotPerOrder',
+          'totalBasketVolume', 'safeToExecuteBatch', 'emergencyReason',
+          'profitFactor', 'falseEntryRatePct', 'rejectedSignalRatePct',
+          'avgSlippagePoints', 'avgExecutionLatencyMs', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Collection 9: system_events (Immutable state transition stream)
+    match /system_events/{eventId} {
+      allow get: if isValidId(eventId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(eventId)
+        && isValidSystemEvent(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Collection 10: signal_history (Immutable feature + gate evaluation stream)
+    match /signal_history/{signalId} {
+      allow get: if isValidId(signalId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(signalId)
+        && isValidSignalHistory(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

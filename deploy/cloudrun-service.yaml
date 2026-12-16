@@ -1,0 +1,57 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: aurumdesk-xauusd-engine
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        # Prevent scale-to-zero so the autonomous engine keeps running 24/7
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "1"
+        # Keep CPU allocated continuously outside HTTP requests for WebSocket + tick loop
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/startup-cpu-boost: "true"
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      containers:
+        - image: gcr.io/PROJECT_ID/aurumdesk-xauusd-engine:latest
+          ports:
+            - containerPort: 3000
+          resources:
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            periodSeconds: 30
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: EXNESS_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: exness-account-id
+                  key: latest
+            - name: EXNESS_API_URL
+              value: "api.exness.com"
+            - name: EXNESS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: exness-api-token
+                  key: latest
+            - name: EXNESS_API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: exness-api-secret
+                  key: latest
+            - name: ENGINE_ADMIN_PASSCODE
+              valueFrom:
+                secretKeyRef:
+                  name: engine-admin-passcode
+                  key: latest

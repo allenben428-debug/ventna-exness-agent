@@ -1,0 +1,6 @@
+{
+  "name": "AurumDesk",
+  "description": "Autonomous XAUUSD multi-timeframe basket scalping engine with Exness / MT5 broker connectivity, real-time market data, basket trailing profit, and risk governance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

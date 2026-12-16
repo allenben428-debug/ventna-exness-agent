@@ -1,0 +1,368 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated operator profile for VENTNA EXNESS AGENT",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["operator"] },
+        "exnessAccountId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "exnessAccountId", "createdAt", "updatedAt"]
+    },
+    "TradingSettings": {
+      "title": "TradingSettings",
+      "description": "User trading preferences, basket profit targets, zero-loss rules, and risk parameters",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tradingFrequency": { "type": "string", "enum": ["SELECTIVE", "ACTIVE", "AGGRESSIVE"] },
+        "dynamicLotSizing": { "type": "boolean" },
+        "simultaneousOrdersCount": { "type": "number" },
+        "referenceCapitalUsd": { "type": "number" },
+        "referenceLotSize": { "type": "number" },
+        "maxBasketExposureLots": { "type": "number" },
+        "maxMarginUtilizationPct": { "type": "number" },
+        "maxDailyDrawdownPct": { "type": "number" },
+        "basketTakeProfitUsd": { "type": "number" },
+        "basketMaxLossUsd": { "type": "number" },
+        "basketTrailingActivationUsd": { "type": "number" },
+        "basketTrailingDistanceUsd": { "type": "number" },
+        "breakevenLockBufferUsd": { "type": "number" },
+        "studyCooldownSec": { "type": "number" },
+        "minProfitBeforeCloseUsd": { "type": "number" },
+        "neverCloseAtLoss": { "type": "boolean" },
+        "enableTrendHold": { "type": "boolean" },
+        "volatilityNewsGuard": { "type": "boolean" },
+        "enableBasketProfitClosing": { "type": "boolean" },
+        "enableBasketTrailing": { "type": "boolean" },
+        "enableBasketBreakeven": { "type": "boolean" },
+        "closeOnAnyProfit": { "type": "boolean" },
+        "dynamicBasketPlSl": { "type": "boolean" },
+        "maxSpreadPoints": { "type": "number" },
+        "minSignalConfidence": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "tradingFrequency", "dynamicLotSizing", "simultaneousOrdersCount",
+        "referenceCapitalUsd", "referenceLotSize", "maxBasketExposureLots",
+        "maxMarginUtilizationPct", "maxDailyDrawdownPct", "basketTakeProfitUsd",
+        "basketMaxLossUsd", "basketTrailingActivationUsd", "basketTrailingDistanceUsd",
+        "breakevenLockBufferUsd", "studyCooldownSec", "minProfitBeforeCloseUsd",
+        "neverCloseAtLoss", "enableTrendHold", "volatilityNewsGuard",
+        "enableBasketProfitClosing", "enableBasketTrailing", "enableBasketBreakeven",
+        "closeOnAnyProfit", "dynamicBasketPlSl", "maxSpreadPoints",
+        "minSignalConfidence", "createdAt", "updatedAt"
+      ]
+    },
+    "AgentState": {
+      "title": "AgentState",
+      "description": "Live autonomous trading state machine, Exness API status, and active basket telemetry",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "mode": { "type": "string", "enum": ["DEMO_SANDBOX", "EXNESS_API"] },
+        "state": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "autonomousRunning": { "type": "boolean" },
+        "newEntriesPaused": { "type": "boolean" },
+        "activeDirection": { "type": "string", "enum": ["BUY", "SELL", "FLAT"] },
+        "directionLockStatus": { "type": "string", "enum": ["LOCKED", "UNLOCKED"] },
+        "basketId": { "type": "string", "maxLength": 64 },
+        "basketNetProfit": { "type": "number" },
+        "basketPeakProfit": { "type": "number" },
+        "openPositionsCount": { "type": "number" },
+        "exnessConnected": { "type": "boolean" },
+        "wsConnected": { "type": "boolean" },
+        "marketSource": { "type": "string", "maxLength": 160 },
+        "lastBid": { "type": "number" },
+        "lastAsk": { "type": "number" },
+        "spreadPoints": { "type": "number" },
+        "lastExecutionEvent": { "type": "string", "maxLength": 400 },
+        "decisionAction": { "type": "string", "enum": ["BUY", "SELL", "HOLD"] },
+        "decisionConfidence": { "type": "number" },
+        "gateStatusLabel": { "type": "string", "maxLength": 48 },
+        "gateAuthorized": { "type": "boolean" },
+        "trendRegime": { "type": "string", "enum": ["UPTREND", "DOWNTREND", "RANGE"] },
+        "candleType": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "workerId", "mode", "state", "autonomousRunning", "newEntriesPaused",
+        "activeDirection", "directionLockStatus", "basketId", "basketNetProfit",
+        "basketPeakProfit", "openPositionsCount", "exnessConnected", "wsConnected",
+        "marketSource", "lastBid", "lastAsk", "spreadPoints", "lastExecutionEvent",
+        "decisionAction", "decisionConfidence", "gateStatusLabel", "gateAuthorized",
+        "trendRegime", "candleType", "createdAt", "updatedAt"
+      ]
+    },
+    "OpenPosition": {
+      "title": "OpenPosition",
+      "description": "Active XAUUSD open position synchronized with Exness",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "executionId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "brokerOrderId": { "type": "string", "maxLength": 64 },
+        "basketId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "direction": { "type": "string", "enum": ["BUY", "SELL"] },
+        "volume": { "type": "number" },
+        "entryPrice": { "type": "number" },
+        "currentPrice": { "type": "number" },
+        "stopLoss": { "type": "number" },
+        "takeProfit": { "type": "number" },
+        "floatingProfit": { "type": "number" },
+        "netProfit": { "type": "number" },
+        "status": { "type": "string", "enum": ["PENDING", "OPEN", "MODIFYING", "CLOSING"] },
+        "setupType": { "type": "string", "maxLength": 64 },
+        "entryTimestamp": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "executionId", "brokerOrderId", "basketId", "symbol", "direction",
+        "volume", "entryPrice", "currentPrice", "stopLoss", "takeProfit",
+        "floatingProfit", "netProfit", "status", "setupType", "entryTimestamp",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "TradeHistoryEntry": {
+      "title": "TradeHistoryEntry",
+      "description": "Immutable record of closed XAUUSD trades synchronized from Exness",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "executionId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "brokerOrderId": { "type": "string", "maxLength": 64 },
+        "basketId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "direction": { "type": "string", "enum": ["BUY", "SELL"] },
+        "volume": { "type": "number" },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "realizedProfit": { "type": "number" },
+        "commission": { "type": "number" },
+        "swap": { "type": "number" },
+        "closeReason": { "type": "string", "maxLength": 300 },
+        "entryTimestamp": { "type": "number" },
+        "closedAt": { "type": "number" },
+        "status": { "type": "string", "enum": ["CLOSED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "executionId", "brokerOrderId", "basketId", "symbol", "direction",
+        "volume", "entryPrice", "exitPrice", "realizedProfit", "commission", "swap",
+        "closeReason", "entryTimestamp", "closedAt", "status", "createdAt"
+      ]
+    },
+    "MarketAnalysisSnapshot": {
+      "title": "MarketAnalysisSnapshot",
+      "description": "Multi-timeframe XAUUSD market structure and signal evaluation snapshot",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "digits": { "type": "number" },
+        "bid": { "type": "number" },
+        "ask": { "type": "number" },
+        "spreadPoints": { "type": "number" },
+        "macroDirection": { "type": "string", "maxLength": 24 },
+        "structureConfirmation": { "type": "string", "maxLength": 24 },
+        "setupConfirmation": { "type": "string", "maxLength": 24 },
+        "executionTrigger": { "type": "string", "maxLength": 24 },
+        "trendState": { "type": "string", "maxLength": 32 },
+        "confluenceScore": { "type": "number" },
+        "signalDirection": { "type": "string", "enum": ["BUY", "SELL", "HOLD"] },
+        "signalConfidence": { "type": "number" },
+        "setupType": { "type": "string", "maxLength": 48 },
+        "structuralInvalidationLevel": { "type": "number" },
+        "inAbnormalVolatility": { "type": "boolean" },
+        "summary": { "type": "string", "maxLength": 400 },
+        "candleType": { "type": "string", "maxLength": 32 },
+        "trendRegime": { "type": "string", "enum": ["UPTREND", "DOWNTREND", "RANGE"] },
+        "velocityShort": { "type": "number" },
+        "accelerationCondition": { "type": "string", "maxLength": 32 },
+        "bullishTickRatio": { "type": "number" },
+        "bearishTickRatio": { "type": "number" },
+        "buyAlignment": { "type": "number" },
+        "sellAlignment": { "type": "number" },
+        "decisionAction": { "type": "string", "enum": ["BUY", "SELL", "HOLD"] },
+        "decisionConfidence": { "type": "number" },
+        "decisionSource": { "type": "string", "maxLength": 32 },
+        "gateAuthorized": { "type": "boolean" },
+        "gateStatusLabel": { "type": "string", "maxLength": 48 },
+        "rejectionSummary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "symbol", "digits", "bid", "ask", "spreadPoints", "macroDirection",
+        "structureConfirmation", "setupConfirmation", "executionTrigger", "trendState",
+        "confluenceScore", "signalDirection", "signalConfidence", "setupType",
+        "structuralInvalidationLevel", "inAbnormalVolatility", "summary",
+        "candleType", "trendRegime", "velocityShort", "accelerationCondition",
+        "bullishTickRatio", "bearishTickRatio", "buyAlignment", "sellAlignment",
+        "decisionAction", "decisionConfidence", "decisionSource", "gateAuthorized",
+        "gateStatusLabel", "rejectionSummary", "createdAt", "updatedAt"
+      ]
+    },
+    "ExecutionLog": {
+      "title": "ExecutionLog",
+      "description": "Immutable trading execution and operational audit log entry",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "logId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "level": { "type": "string", "enum": ["INFO", "WARN", "ERROR", "EXECUTION"] },
+        "category": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "details": { "type": "string", "maxLength": 500 },
+        "eventTimestamp": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "logId", "level", "category", "message", "details", "eventTimestamp", "createdAt"]
+    },
+    "RiskMonitorSnapshot": {
+      "title": "RiskMonitorSnapshot",
+      "description": "Live account equity, margin health, drawdown guard, and lot sizing monitor",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "isDemo": { "type": "boolean" },
+        "balance": { "type": "number" },
+        "equity": { "type": "number" },
+        "freeMargin": { "type": "number" },
+        "usedMargin": { "type": "number" },
+        "marginLevel": { "type": "number" },
+        "dailyStartEquity": { "type": "number" },
+        "dailyDrawdownPct": { "type": "number" },
+        "dailyDrawdownBreached": { "type": "boolean" },
+        "dailyProfit": { "type": "number" },
+        "totalRealizedProfit": { "type": "number" },
+        "winRatePct": { "type": "number" },
+        "lotPerOrder": { "type": "number" },
+        "totalBasketVolume": { "type": "number" },
+        "safeToExecuteBatch": { "type": "boolean" },
+        "emergencyReason": { "type": "string", "maxLength": 300 },
+        "profitFactor": { "type": "number" },
+        "falseEntryRatePct": { "type": "number" },
+        "rejectedSignalRatePct": { "type": "number" },
+        "avgSlippagePoints": { "type": "number" },
+        "avgExecutionLatencyMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "accountId", "isDemo", "balance", "equity", "freeMargin",
+        "usedMargin", "marginLevel", "dailyStartEquity", "dailyDrawdownPct",
+        "dailyDrawdownBreached", "dailyProfit", "totalRealizedProfit", "winRatePct",
+        "lotPerOrder", "totalBasketVolume", "safeToExecuteBatch", "emergencyReason",
+        "profitFactor", "falseEntryRatePct", "rejectedSignalRatePct",
+        "avgSlippagePoints", "avgExecutionLatencyMs", "createdAt", "updatedAt"
+      ]
+    },
+    "SystemEvent": {
+      "title": "SystemEvent",
+      "description": "Immutable state machine transition and connectivity event",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "fromState": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "toState": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "eventTimestamp": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "eventId", "fromState", "toState", "reason", "eventTimestamp", "createdAt"]
+    },
+    "SignalHistoryEntry": {
+      "title": "SignalHistoryEntry",
+      "description": "Immutable deterministic feature, decision engine, and execution gate evaluation record",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "signalId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "direction": { "type": "string", "enum": ["BUY", "SELL", "HOLD"] },
+        "setupType": { "type": "string", "maxLength": 48 },
+        "candleType": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "trendRegime": { "type": "string", "enum": ["UPTREND", "DOWNTREND", "RANGE"] },
+        "velocityShort": { "type": "number" },
+        "accelerationCondition": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "bullishTickRatio": { "type": "number" },
+        "bearishTickRatio": { "type": "number" },
+        "buyAlignment": { "type": "number" },
+        "sellAlignment": { "type": "number" },
+        "decisionAction": { "type": "string", "enum": ["BUY", "SELL", "HOLD"] },
+        "decisionConfidence": { "type": "number" },
+        "decisionSource": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "gateAuthorized": { "type": "boolean" },
+        "statusLabel": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "rejectionSummary": { "type": "string", "maxLength": 400 },
+        "executed": { "type": "boolean" },
+        "eventTimestamp": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "signalId", "symbol", "direction", "setupType", "candleType",
+        "trendRegime", "velocityShort", "accelerationCondition", "bullishTickRatio",
+        "bearishTickRatio", "buyAlignment", "sellAlignment", "decisionAction",
+        "decisionConfidence", "decisionSource", "gateAuthorized", "statusLabel",
+        "rejectionSummary", "executed", "eventTimestamp", "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated operator profiles (owner-only PII isolation)"
+    },
+    "/trading_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/TradingSettings" },
+      "description": "Operator trading & basket risk configuration persisted per user"
+    },
+    "/agent_state/{stateId}": {
+      "schema": { "$ref": "#/entities/AgentState" },
+      "description": "Live autonomous engine & Exness telemetry state per user"
+    },
+    "/open_positions/{positionId}": {
+      "schema": { "$ref": "#/entities/OpenPosition" },
+      "description": "Open XAUUSD positions mirrored from Exness"
+    },
+    "/trade_history/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradeHistoryEntry" },
+      "description": "Closed XAUUSD execution ledger"
+    },
+    "/market_analysis/{analysisId}": {
+      "schema": { "$ref": "#/entities/MarketAnalysisSnapshot" },
+      "description": "Multi-timeframe XAUUSD structure and signal analysis snapshots"
+    },
+    "/execution_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ExecutionLog" },
+      "description": "Audit and execution log entries"
+    },
+    "/risk_monitor/{monitorId}": {
+      "schema": { "$ref": "#/entities/RiskMonitorSnapshot" },
+      "description": "Account equity, margin, drawdown, and dynamic lot sizing monitor"
+    },
+    "/system_events/{eventId}": {
+      "schema": { "$ref": "#/entities/SystemEvent" },
+      "description": "State machine transitions and system health events"
+    },
+    "/signal_history/{signalId}": {
+      "schema": { "$ref": "#/entities/SignalHistoryEntry" },
+      "description": "Immutable record of deterministic feature snapshots, decision outputs, and gate verdicts"
+    }
+  }
+}
