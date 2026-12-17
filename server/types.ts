@@ -14,6 +14,134 @@ export type EngineState =
   | 'PAUSED'
   | 'EMERGENCY_STOP';
 
+export type RecoveryState =
+  | 'RUNNING'
+  | 'MARKET_CLOSED'
+  | 'WAITING_FOR_MARKET_OPEN'
+  | 'API_RATE_LIMITED'
+  | 'WAITING_FOR_API_RECOVERY'
+  | 'NEWS_RESTRICTED'
+  | 'WAITING_FOR_NEWS_EXPIRATION'
+  | 'CONNECTION_LOST'
+  | 'RECONNECTING'
+  | 'SYNCHRONIZING'
+  | 'RECOVERING'
+  | 'RESUMING'
+  | 'ERROR_RECOVERY';
+
+export interface RecoveryTransitionEntry {
+  id?: number;
+  fromState: RecoveryState;
+  toState: RecoveryState;
+  reason: string;
+  timestamp: number;
+}
+
+export interface RecoveryCheckpoint {
+  desiredAutonomousRunning: boolean;
+  lastMode: TradingMode;
+  recoveryState: RecoveryState;
+  cleanShutdown: boolean;
+  lastHealthyAt: number;
+  lastRecoveryAt: number | null;
+  cooldownUntil: number | null;
+  nextRetryAt: number | null;
+  retryCount: number;
+  consecutiveFailures: number;
+  totalRecoveries: number;
+  openPositionsCount: number;
+  activeBasketId: string | null;
+  lastError: string | null;
+  updatedAt: number;
+}
+
+export interface RecoveryStatus {
+  state: RecoveryState;
+  previousState: RecoveryState | null;
+  reason: string;
+  desiredAutonomousRunning: boolean;
+  cleanShutdownRecovered: boolean;
+  marketOpen: boolean;
+  marketCloseReason: string | null;
+  nextMarketOpenAt: number | null;
+  rateLimited: boolean;
+  rateLimitCooldownUntil: number | null;
+  rateLimitRetryAfterSec: number;
+  restRateLimitPerMin: number | null;
+  newsRestricted: boolean;
+  newsRestrictionReason: string | null;
+  newsExpiresAt: number | null;
+  connectionLost: boolean;
+  lastHealthyAt: number;
+  lastRecoveryAt: number | null;
+  nextRetryAt: number | null;
+  retryCount: number;
+  consecutiveFailures: number;
+  totalRecoveries: number;
+  backoffDelayMs: number;
+  watchdogHealthy: boolean;
+  offlineAutonomousReady: boolean;
+  openPositionsProtectedCount: number;
+  lastError: string | null;
+  transitions: RecoveryTransitionEntry[];
+  updatedAt: number;
+}
+
+export type NotificationCategory =
+  | 'SYSTEM'
+  | 'TRADE_OPENED'
+  | 'BASKET_CLOSED'
+  | 'RECOVERY'
+  | 'RATE_LIMIT'
+  | 'MARKET_SESSION'
+  | 'NEWS_GUARD'
+  | 'EMERGENCY';
+
+export type NotificationSeverity = 'INFO' | 'SUCCESS' | 'WARN' | 'CRITICAL';
+
+export interface NotificationEntry {
+  id?: number;
+  category: NotificationCategory;
+  severity: NotificationSeverity;
+  title: string;
+  message: string;
+  details?: string;
+  profitUsd?: number | null;
+  basketId?: string | null;
+  offlineGenerated: boolean;
+  timestamp: number;
+}
+
+export interface OfflineAutonomyStats {
+  backendStartedAt: number;
+  lastClientConnectedAt: number | null;
+  connectedDashboardClients: number;
+  tradesExecutedOffline: number;
+  basketsClosedOffline: number;
+  recoveriesOffline: number;
+  offlineNetProfitUsd: number;
+  autonomousUptimeSec: number;
+}
+
+export interface ReconnectSyncPayload {
+  serverTime: number;
+  offlineDurationMs: number;
+  missedNotifications: NotificationEntry[];
+  liveStatus: {
+    state: EngineState;
+    recoveryState: RecoveryState;
+    autonomousRunning: boolean;
+    newEntriesPaused: boolean;
+    activeDirection: ActiveDirectionMode;
+    openPositionsCount: number;
+    balance: number;
+    equity: number;
+    activeBasketNetProfit: number;
+    mode: TradingMode;
+  };
+  stats: OfflineAutonomyStats;
+}
+
 export type TradingMode = 'DEMO_SANDBOX' | 'EXNESS_API';
 
 export type OrderDirection = 'BUY' | 'SELL';
@@ -134,6 +262,7 @@ export interface VolatilityStatus {
   activeNewsEvents: VolatilityNewsEvent[];
   reason: string | null;
   cooldownRemainingSec: number;
+  cooldownUntil?: number;
 }
 
 export interface TrendAcceptanceState {
@@ -189,6 +318,10 @@ export interface InstrumentSpec {
   swapLongPerLot: number;
   swapShortPerLot: number;
   stopsLevelPoints: number;
+  marginPercent?: number;
+  calcMode?: string;
+  tradeMode?: string;
+  execMode?: string;
 }
 
 export interface AccountSnapshot {
@@ -289,6 +422,10 @@ export interface LotSizingBreakdown {
   estimatedMarginRequiredUsd: number;
   actualAvailableMarginUsd: number;
   safeToExecuteBatch: boolean;
+  effectiveOrdersCount?: number;
+  configuredOrdersCount?: number;
+  minimumOrderMarginUsd?: number;
+  adaptiveMinLotFloorApplied?: boolean;
 }
 
 export interface TradeSignal {
@@ -775,6 +912,124 @@ export interface ExecutionMetricsSummary {
   totalExecutedTrades: number;
 }
 
+export type MarketLossClassification =
+  | 'HEALTHY'
+  | 'MINOR_NOISE'
+  | 'TEMPORARY_PULLBACK'
+  | 'STRUCTURAL_WEAKNESS'
+  | 'CONFIRMED_REVERSAL'
+  | 'DANGEROUS_VOLATILITY';
+
+export type LossRecoveryActionType =
+  | 'NONE'
+  | 'HOLD_PULLBACK'
+  | 'TIGHTEN_PROTECTION'
+  | 'PARTIAL_RISK_REDUCTION'
+  | 'DEFENSIVE_FULL_EXIT'
+  | 'RISK_THROTTLE_PAUSE';
+
+export type RecoveryVerificationOutcome =
+  | 'PENDING'
+  | 'IMPROVING'
+  | 'STABILIZED'
+  | 'ESCALATED_RISK';
+
+export interface PositionLossTelemetry {
+  executionId: string;
+  symbol: string;
+  direction: OrderDirection;
+  volume: number;
+  entryPrice: number;
+  currentPrice: number;
+  stopLoss: number;
+  floatingProfit: number;
+  netProfit: number;
+  drawdownPctOfEquity: number;
+  adverseAtrMultiple: number;
+  heldSec: number;
+  riskStatus: 'PROFITABLE' | 'MINOR_NOISE' | 'PULLBACK_HOLD' | 'AT_RISK' | 'CRITICAL';
+}
+
+export interface AdaptiveSetupMetric {
+  setupType: string;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  netProfitUsd: number;
+  avgLossUsd: number;
+  throttled: boolean;
+}
+
+export interface AdaptiveLearningProfile {
+  sampleSize: number;
+  recentWinRatePct: number;
+  lossStreak: number;
+  winStreak: number;
+  profitFactor: number;
+  avgMaeUsd: number;
+  avgMfeUsd: number;
+  lotScaleMultiplier: number;
+  confidenceAdjustment: number;
+  extraCooldownSec: number;
+  riskRegimeLabel: 'OPTIMAL' | 'CAUTIOUS' | 'DEFENSIVE';
+  blockedSetups: string[];
+  setupMetrics: AdaptiveSetupMetric[];
+  lastUpdatedAt: number;
+  rationale: string;
+}
+
+export interface RecoveryActionVerification {
+  id: string;
+  action: LossRecoveryActionType;
+  classification: MarketLossClassification;
+  reason: string;
+  triggerNetProfitUsd: number;
+  triggerEquityUsd: number;
+  triggerExposureLots: number;
+  postActionNetProfitUsd: number | null;
+  postActionEquityUsd: number | null;
+  postActionExposureLots: number | null;
+  outcome: RecoveryVerificationOutcome;
+  verifiedAt: number | null;
+  createdAt: number;
+}
+
+export interface TradingModeRecoveryProfile {
+  modeLabel: string;
+  pullbackAtrTolerance: number;
+  partialTrimDrawdownPct: number;
+  defensiveExitDrawdownPct: number;
+  maxExposureScaleFactor: number;
+  lossCooldownSec: number;
+}
+
+export interface IntelligentLossMonitorState {
+  enabled: boolean;
+  nonMartingaleEnforced: boolean;
+  activeModeProfile: TradingModeRecoveryProfile;
+  marketClassification: MarketLossClassification;
+  recommendedAction: LossRecoveryActionType;
+  actionReason: string;
+  structureBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  pullbackConfidence: number;
+  reversalConfidence: number;
+  floatingDrawdownUsd: number;
+  floatingDrawdownPct: number;
+  worstLegLossUsd: number;
+  worstLegExecutionId: string | null;
+  spreadRiskScore: number;
+  slippageRiskScore: number;
+  lossPreventionBlocked: boolean;
+  lossPreventionReasons: string[];
+  lossCooldownRemainingSec: number;
+  exposureReductionApplied: boolean;
+  learningProfile: AdaptiveLearningProfile;
+  openLegRisks: PositionLossTelemetry[];
+  recentVerifications: RecoveryActionVerification[];
+  updatedAt: number;
+}
+
 export interface EngineSnapshot {
   strategyId: string;
   workerId: string;
@@ -829,5 +1084,10 @@ export interface EngineSnapshot {
     bidAskCandlesSupported: boolean;
     staleWarning: string | null;
   };
+  recoveryStatus?: RecoveryStatus;
+  notifications?: NotificationEntry[];
+  offlineStats?: OfflineAutonomyStats;
+  lossIntelligence?: IntelligentLossMonitorState;
 }
+
 

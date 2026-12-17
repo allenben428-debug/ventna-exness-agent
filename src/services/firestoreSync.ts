@@ -21,12 +21,7 @@ const cleanId = (raw: string, fallback = 'ID') => {
 };
 
 function buildTradingSettingsPayload(uid: string, cfg: RiskConfig) {
-  const freq =
-    cfg.tradingFrequency === 'SELECTIVE' ||
-    cfg.tradingFrequency === 'ACTIVE' ||
-    cfg.tradingFrequency === 'AGGRESSIVE'
-      ? cfg.tradingFrequency
-      : 'AGGRESSIVE';
+  const freq = 'AGGRESSIVE' as const;
 
   return {
     ownerId: uid,

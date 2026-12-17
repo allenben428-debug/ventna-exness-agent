@@ -1,6 +1,27 @@
 import type { EngineSnapshot, Timeframe } from '../types.ts';
 
 const SNAPSHOT_CACHE_KEY = 'ventna_cached_snapshot_v1';
+const LAST_SEEN_NOTIF_KEY = 'ventna_last_seen_notif_ts';
+
+export function getLastSeenNotificationAt(): number {
+  try {
+    const raw = window.localStorage.getItem(LAST_SEEN_NOTIF_KEY);
+    const parsed = raw ? Number(raw) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setLastSeenNotificationAt(ts: number): void {
+  try {
+    if (Number.isFinite(ts) && ts > 0) {
+      window.localStorage.setItem(LAST_SEEN_NOTIF_KEY, String(Math.round(ts)));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 /**
  * Auto-configured same-origin REST & WebSocket URLs.
@@ -10,9 +31,10 @@ export function apiUrl(path: string): string {
   return path.startsWith('/') ? path : `/${path}`;
 }
 
-export function wsStreamUrl(): string {
+export function wsStreamUrl(sinceMs?: number): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}/ws/stream`;
+  const query = sinceMs && Number.isFinite(sinceMs) && sinceMs > 0 ? `?since=${Math.round(sinceMs)}` : '';
+  return `${proto}//${window.location.host}/ws/stream${query}`;
 }
 
 export interface ResilientFetchOptions {

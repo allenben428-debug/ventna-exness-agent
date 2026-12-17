@@ -162,12 +162,16 @@ export function computeIndicators(
   const ema9Arr = emaSeries(closes, 9);
   const ema21Arr = emaSeries(closes, 21);
   const ema50Arr = emaSeries(closes, 50);
+  const ema200Arr = emaSeries(closes, 200);
 
   const ema9 = Number(ema9Arr[ema9Arr.length - 1].toFixed(3));
   const ema21 = Number(ema21Arr[ema21Arr.length - 1].toFixed(3));
   const ema50 = Number(ema50Arr[ema50Arr.length - 1].toFixed(3));
+  const ema200 = Number(ema200Arr[ema200Arr.length - 1].toFixed(3));
   const prevEma9 = ema9Arr[Math.max(0, ema9Arr.length - 4)];
   const emaSlope = Number((ema9 - prevEma9).toFixed(3));
+  const prevEma200 = ema200Arr[Math.max(0, ema200Arr.length - 5)];
+  const ema200Slope = Number((ema200 - prevEma200).toFixed(3));
 
   const ema12Arr = emaSeries(closes, 12);
   const ema26Arr = emaSeries(closes, 26);
@@ -197,6 +201,14 @@ export function computeIndicators(
     trend = 'BEARISH';
   }
 
+  const isTrendAligned =
+    (ema9 > ema21 && ema21 > ema50 && ema50 >= ema200 && lastPrice > ema21) ||
+    (ema9 < ema21 && ema21 < ema50 && ema50 <= ema200 && lastPrice < ema21);
+  const trendStrength = Number(Math.min(100, adx14 * 1.8 + (isTrendAligned ? 35 : 0)).toFixed(1));
+  const atrStretchFromEma50 = atr14 > 0 ? Math.abs(lastPrice - ema50) / atr14 : 0;
+  const extendedMove = atrStretchFromEma50 >= 2.6;
+  const momentumExhaustion = extendedMove || rsi14 >= 78 || rsi14 <= 22;
+
   const atrRatio = lastPrice > 0 ? (atr14 / lastPrice) * 10000 : 10; // in bps
   let volatilityRegime: TimeframeIndicators['volatilityRegime'] = 'NORMAL';
   if (atrRatio < 1.2) volatilityRegime = 'LOW';
@@ -208,6 +220,12 @@ export function computeIndicators(
     ema9,
     ema21,
     ema50,
+    ema200,
+    ema200Slope,
+    trendStrength,
+    isTrendAligned,
+    extendedMove,
+    momentumExhaustion,
     rsi14,
     macd,
     macdSignal,

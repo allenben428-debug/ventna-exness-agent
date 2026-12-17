@@ -136,7 +136,10 @@ export function evaluateVolatilityAndNews(
 
   if (activeEvents.length > 0 && riskConfig.volatilityNewsGuard !== false) {
     inAbnormal = true;
-    rollingState.cooldownUntil = Math.max(rollingState.cooldownUntil, now + 60_000);
+    const maxEventExpiry = Math.max(
+      ...activeEvents.map((e) => e.time + 25 * 60_000)
+    );
+    rollingState.cooldownUntil = Math.max(rollingState.cooldownUntil, now + 60_000, maxEventExpiry);
     reason = `High-Impact Economic Release Active: ${activeEvents.map((e) => e.title).join('; ')} — new entries guarded`;
   } else if (spreadExpansionRatio >= maxSpreadMult) {
     inAbnormal = true;
@@ -150,6 +153,8 @@ export function evaluateVolatilityAndNews(
     inAbnormal = true;
     const rem = Math.ceil((rollingState.cooldownUntil - now) / 1000);
     reason = `Volatility cooldown active (${rem}s remaining for spread/volatility normalization)`;
+  } else if (rollingState.cooldownUntil > 0 && now >= rollingState.cooldownUntil) {
+    rollingState.cooldownUntil = 0;
   }
 
   const cooldownRemainingSec = Math.max(0, Math.ceil((rollingState.cooldownUntil - now) / 1000));
@@ -161,5 +166,15 @@ export function evaluateVolatilityAndNews(
     activeNewsEvents: activeEvents,
     reason,
     cooldownRemainingSec,
+    cooldownUntil: rollingState.cooldownUntil > now ? rollingState.cooldownUntil : undefined,
   };
 }
+
+export function setVolatilityCooldownForTest(cooldownUntilMs: number): void {
+  rollingState.cooldownUntil = cooldownUntilMs;
+}
+
+export function getVolatilityCooldownUntil(): number {
+  return rollingState.cooldownUntil;
+}
+

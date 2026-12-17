@@ -109,9 +109,11 @@ export function evaluateXauusdSignal(ctx: StrategyContext): TradeSignal {
     );
   }
 
-  // 3. Tick-level momentum impulse (fast 4-tick & 8-tick micro-velocity)
+  // 3. Tick-level momentum impulse & micro-acceleration (4-tick, 8-tick & order-flow balance)
   let tickVelocity8 = 0;
   let tickVelocity4 = 0;
+  let tickAcceleration = 0;
+  let tickImbalanceRatio = 0.5;
   if (recentTicks.length >= 6) {
     const first8 = recentTicks[Math.max(0, recentTicks.length - 8)].mid;
     const last = recentTicks[recentTicks.length - 1].mid;
@@ -121,6 +123,18 @@ export function evaluateXauusdSignal(ctx: StrategyContext): TradeSignal {
     const first4 = recentTicks[Math.max(0, recentTicks.length - 4)].mid;
     const last = recentTicks[recentTicks.length - 1].mid;
     tickVelocity4 = Number((last - first4).toFixed(3));
+    tickAcceleration = Number((tickVelocity4 * 2 - tickVelocity8).toFixed(3));
+  }
+  if (recentTicks.length >= 8) {
+    let upTicks = 0;
+    let downTicks = 0;
+    for (let i = recentTicks.length - 8; i < recentTicks.length; i++) {
+      const diff = recentTicks[i].mid - recentTicks[i - 1].mid;
+      if (diff > 0.001) upTicks++;
+      else if (diff < -0.001) downTicks++;
+    }
+    const tot = upTicks + downTicks;
+    if (tot > 0) tickImbalanceRatio = upTicks / tot;
   }
 
   const lastBar = m1Candles[m1Candles.length - 1];
@@ -128,7 +142,7 @@ export function evaluateXauusdSignal(ctx: StrategyContext): TradeSignal {
   const recentHigh = Math.max(...m1Candles.slice(-6, -1).map((c) => c.high));
   const recentLow = Math.min(...m1Candles.slice(-6, -1).map((c) => c.low));
 
-  // Independent BUY and SELL scoring across 5 complementary detectors
+  // Independent BUY and SELL scoring across complementary detectors
   let bullScore = 0;
   let bearScore = 0;
   const bullReasons: string[] = [];
@@ -169,6 +183,25 @@ export function evaluateXauusdSignal(ctx: StrategyContext): TradeSignal {
     bearReasons.push('M5 trend bearish');
   }
 
+  // Detector A2: Institutional 4-Timeframe Unison Alignment
+  const mtfBullUnison =
+    (h1?.trend === 'BULLISH' || marketStructure?.primaryH1Trend === 'BULLISH') &&
+    m15.trend === 'BULLISH' &&
+    m5.trend === 'BULLISH' &&
+    m1.ema9 > m1.ema21;
+  const mtfBearUnison =
+    (h1?.trend === 'BEARISH' || marketStructure?.primaryH1Trend === 'BEARISH') &&
+    m15.trend === 'BEARISH' &&
+    m5.trend === 'BEARISH' &&
+    m1.ema9 < m1.ema21;
+  if (mtfBullUnison) {
+    bullScore += 8;
+    bullReasons.push('MTF 4-Timeframe institutional unison alignment (H1+M15+M5+M1)');
+  } else if (mtfBearUnison) {
+    bearScore += 8;
+    bearReasons.push('MTF 4-Timeframe institutional unison alignment (H1+M15+M5+M1)');
+  }
+
   // Detector B: Short-term M1 Trend & VWAP Confluence
   if (m1.ema9 > m1.ema21) {
     bullScore += 12;
@@ -177,6 +210,10 @@ export function evaluateXauusdSignal(ctx: StrategyContext): TradeSignal {
       bullScore += 6;
       bullReasons.push('Price > VWAP');
     }
+    if (tick.bid >= m1.vwap && tick.bid <= m1.vwap + m1.atr14 * 0.35 && tickVelocity4 > 0.02) {
+      bullScore += 6;
+      bullReasons.push('VWAP support micro-bounce confirmed');
+    }
   } else if (m1.ema9 < m1.ema21) {
     bearScore += 12;
     bearReasons.push('M1 EMA9<21');
@@ -184,16 +221,30 @@ export function evaluateXauusdSignal(ctx: StrategyContext): TradeSignal {
       bearScore += 6;
       bearReasons.push('Price < VWAP');
     }
+    if (tick.ask <= m1.vwap && tick.ask >= m1.vwap - m1.atr14 * 0.35 && tickVelocity4 < -0.02) {
+      bearScore += 6;
+      bearReasons.push('VWAP resistance micro-rejection confirmed');
+    }
   }
 
-  // Detector C: Tick Momentum & MACD Impulse (evaluates every tick without waiting for bar close)
+  // Detector C: Tick Momentum & MACD Impulse with Acceleration Filter
   if (tickVelocity8 >= 0.12 || tickVelocity4 >= 0.08) {
-    bullScore += 16;
-    bullReasons.push(`Tick momentum +${tickVelocity8.toFixed(3)}`);
+    const isAccelerating = tickAcceleration > 0 || tickImbalanceRatio >= 0.60;
+    bullScore += isAccelerating ? 18 : 14;
+    bullReasons.push(
+      isAccelerating
+        ? `Tick momentum +${tickVelocity8.toFixed(3)} (accel +${tickAcceleration.toFixed(3)}, flow ${(tickImbalanceRatio * 100).toFixed(0)}% bulls)`
+        : `Tick momentum +${tickVelocity8.toFixed(3)}`
+    );
     buySetup = 'MOMENTUM_SCALP';
   } else if (tickVelocity8 <= -0.12 || tickVelocity4 <= -0.08) {
-    bearScore += 16;
-    bearReasons.push(`Tick momentum ${tickVelocity8.toFixed(3)}`);
+    const isAccelerating = tickAcceleration < 0 || tickImbalanceRatio <= 0.40;
+    bearScore += isAccelerating ? 18 : 14;
+    bearReasons.push(
+      isAccelerating
+        ? `Tick momentum ${tickVelocity8.toFixed(3)} (accel ${tickAcceleration.toFixed(3)}, flow ${((1 - tickImbalanceRatio) * 100).toFixed(0)}% bears)`
+        : `Tick momentum ${tickVelocity8.toFixed(3)}`
+    );
     sellSetup = 'MOMENTUM_SCALP';
   }
 
@@ -508,12 +559,12 @@ export function evaluateXauusdSignal(ctx: StrategyContext): TradeSignal {
 
   const entryPrice = direction === 'SELL' ? tick.bid : tick.ask;
 
-  // Primary exit strategy is centralized Basket Profit Manager (no individual TP/SL unless explicitly enabled)
+  // Professional individual position-level Stop Loss and Take Profit (ATR-based)
   let stopLoss = 0;
   let takeProfit = 0;
-  if (riskConfig.useIndividualPositionSlTp && direction !== 'HOLD') {
-    const atrSlDist = Math.max(1.5, Math.min(8.0, Number((m1.atr14 * 1.8).toFixed(3))));
-    const atrTpDist = Number((atrSlDist * 1.65).toFixed(3));
+  if (direction !== 'HOLD') {
+    const atrSlDist = Math.max(1.8, Math.min(8.5, Number((m1.atr14 * 1.8).toFixed(3))));
+    const atrTpDist = Number((atrSlDist * 2.5).toFixed(3));
     stopLoss =
       direction === 'SELL'
         ? Number((entryPrice + atrSlDist).toFixed(3))

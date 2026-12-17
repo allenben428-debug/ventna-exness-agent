@@ -282,10 +282,12 @@ export class BasketProfitManager {
       ? Math.max(strictTargetUsd, rawProFloorMinUsd)
       : rawProFloorMinUsd;
 
-    const armThresholdUsd = enforceStrict
-      ? Number((strictTargetUsd * 1.05).toFixed(2))
+    const armThresholdUsd = enforceStrict && closeAtStrict
+      ? strictTargetUsd
+      : enforceStrict
+      ? Number(Math.max(strictTargetUsd, rawProFloorMinUsd).toFixed(2))
       : Number(
-          Math.max(proFloorMinUsd * 1.35, Math.min(effectiveTakeProfitUsd * 0.08, proFloorMinUsd * 2.0)).toFixed(2)
+          Math.max(proFloorMinUsd, Math.min(effectiveTakeProfitUsd * 0.08, proFloorMinUsd * 1.5)).toFixed(2)
         );
 
     const enableBreakeven = config.enableBasketBreakeven !== false;
@@ -301,23 +303,27 @@ export class BasketProfitManager {
       let stepFloor = 0;
 
       if (enableBreakeven && (basket.breakevenActive || (netProfit > 0 && basket.peakProfit >= armThresholdUsd))) {
-        if (progress >= 0.82) {
+        if (progress >= 0.88) {
+          step = Math.max(step, 7);
+          stepLabel = 'STEP 7: HYPER PROFIT HARVEST (86% TP)';
+          stepFloor = Number((effectiveTakeProfitUsd * 0.86).toFixed(2));
+        } else if (progress >= 0.78) {
           step = Math.max(step, 6);
           stepLabel = 'STEP 6: PEAK EXTRACTION (74% TP)';
           stepFloor = Number((effectiveTakeProfitUsd * 0.74).toFixed(2));
-        } else if (progress >= 0.66) {
+        } else if (progress >= 0.64) {
           step = Math.max(step, 5);
           stepLabel = 'STEP 5: AGGRESSIVE RUNNER (56% TP)';
           stepFloor = Number((effectiveTakeProfitUsd * 0.56).toFixed(2));
-        } else if (progress >= 0.48) {
+        } else if (progress >= 0.46) {
           step = Math.max(step, 4);
           stepLabel = 'STEP 4: MOMENTUM LOCK (38% TP)';
           stepFloor = Number((effectiveTakeProfitUsd * 0.38).toFixed(2));
-        } else if (progress >= 0.32) {
+        } else if (progress >= 0.30) {
           step = Math.max(step, 3);
           stepLabel = 'STEP 3: CORE PROFIT LOCK (22% TP)';
           stepFloor = Number((effectiveTakeProfitUsd * 0.22).toFixed(2));
-        } else if (progress >= 0.18) {
+        } else if (progress >= 0.16) {
           step = Math.max(step, 2);
           stepLabel = 'STEP 2: EARLY PROFIT LOCK (10% TP)';
           stepFloor = Number((effectiveTakeProfitUsd * 0.10).toFixed(2));
@@ -339,14 +345,16 @@ export class BasketProfitManager {
           (basket.direction === 'BUY' && trendAcceptance?.currentState === 'STRONG_BULLISH') ||
           (basket.direction === 'SELL' && trendAcceptance?.currentState === 'STRONG_BEARISH');
         const tightenMult = isStrongTrend
-          ? 0.90 // allow wider breathing room in strong trend
-          : progress >= 0.75
+          ? 0.85
+          : progress >= 0.85
+          ? 0.35 // very tight trailing near TP to harvest maximum peak
+          : progress >= 0.70
           ? 0.45
-          : progress >= 0.55
-          ? 0.65
-          : progress >= 0.35
-          ? 0.80
-          : 1.0;
+          : progress >= 0.50
+          ? 0.60
+          : progress >= 0.30
+          ? 0.75
+          : 0.95;
         const dynamicTrailDist = Math.max(proFloorMinUsd * 0.5, scaledDistance * tightenMult);
         trailingCandidate = Number((basket.peakProfit - dynamicTrailDist).toFixed(2));
         if (step === 0) {
@@ -385,6 +393,26 @@ export class BasketProfitManager {
         }
       }
     }
+
+    basket.swingStopPrice =
+      trendAcceptance?.swingStopPrice ?? basket.structuralInvalidationPrice ?? null;
+    basket.atrTargetPrice = trendAcceptance?.dynamicAtrTrailTarget ?? null;
+    basket.highestFavorableExcursionUsd = Math.max(
+      basket.highestFavorableExcursionUsd ?? 0,
+      basket.peakProfit
+    );
+    basket.maximumAdverseExcursionUsd = Math.min(
+      basket.maximumAdverseExcursionUsd ?? 0,
+      netProfit
+    );
+    basket.trendExitStage =
+      basket.breakevenActive && (basket.profitLockStep ?? 0) >= 2
+        ? 'RUNNER_TRAILING'
+        : basket.breakevenActive
+        ? 'BREAKEVEN_ARMED'
+        : basket.holdTrendActive
+        ? 'TREND_HOLD'
+        : 'INITIAL_RISK';
 
     // Set initial closing status & action note before evaluating exits
     if (netProfit >= minCloseProfit) {
@@ -509,7 +537,7 @@ export class BasketProfitManager {
           return {
             basket,
             shouldClose: true,
-            reason: `Trend Invalidation Exit: Confirmed Bearish CHoCH/BOS in profit +$${netProfit.toFixed(2)} (Bid $${tick.bid.toFixed(3)} < Invalidation $${basket.structuralInvalidationPrice.toFixed(3)})`,
+            reason: `Trend Reversal Exit: Confirmed Bearish CHoCH/BOS in profit +$${netProfit.toFixed(2)} (Bid $${tick.bid.toFixed(3)} < Invalidation $${basket.structuralInvalidationPrice.toFixed(3)})`,
           };
         }
       } else if (basket.direction === 'SELL') {
@@ -524,7 +552,7 @@ export class BasketProfitManager {
           return {
             basket,
             shouldClose: true,
-            reason: `Trend Invalidation Exit: Confirmed Bullish CHoCH/BOS in profit +$${netProfit.toFixed(2)} (Ask $${tick.ask.toFixed(3)} > Invalidation $${basket.structuralInvalidationPrice.toFixed(3)})`,
+            reason: `Trend Reversal Exit: Confirmed Bullish CHoCH/BOS in profit +$${netProfit.toFixed(2)} (Ask $${tick.ask.toFixed(3)} > Invalidation $${basket.structuralInvalidationPrice.toFixed(3)})`,
           };
         }
       }

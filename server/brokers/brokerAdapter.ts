@@ -107,6 +107,7 @@ export class SandboxBrokerAdapter implements IBrokerAdapter {
   private positions = new Map<string, BrokerPositionState>();
   private commissionPerLot = 7.0;
   private faultInjectionOrderIds = new Set<string>();
+  private specOverride: Partial<InstrumentSpec> = {};
 
   constructor(initialBalance = 10000, commissionPerLot = 7.0) {
     this.balance = initialBalance;
@@ -115,6 +116,19 @@ export class SandboxBrokerAdapter implements IBrokerAdapter {
 
   setCommissionPerLot(commission: number): void {
     this.commissionPerLot = Math.max(0, commission);
+  }
+
+  setLeverage(leverage: number): void {
+    this.leverage = Math.max(1, Number.isFinite(leverage) ? leverage : 2000);
+  }
+
+  setInstrumentSpecOverride(patch: Partial<InstrumentSpec>): void {
+    this.specOverride = { ...this.specOverride, ...patch };
+  }
+
+  resetInstrumentSpecOverride(): void {
+    this.specOverride = {};
+    this.leverage = 2000;
   }
 
   injectNextCloseFailure(brokerOrderId: string): void {
@@ -155,22 +169,25 @@ export class SandboxBrokerAdapter implements IBrokerAdapter {
   }
 
   updateMarks(tick: MarketTick): void {
+    const spec = { ...DEFAULT_XAUUSD_SPEC, ...this.specOverride };
     for (const pos of this.positions.values()) {
       const exitPrice = pos.direction === 'BUY' ? tick.bid : tick.ask;
       const diff =
         pos.direction === 'BUY' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice;
       pos.currentPrice = exitPrice;
-      pos.profit = Number((diff * pos.volume * DEFAULT_XAUUSD_SPEC.contractSize).toFixed(2));
+      pos.profit = Number((diff * pos.volume * spec.contractSize).toFixed(2));
     }
   }
 
   async getAccountInfo(): Promise<AccountSnapshot> {
+    const spec = { ...DEFAULT_XAUUSD_SPEC, ...this.specOverride };
+    const marginFactor = spec.marginPercent && spec.marginPercent > 0 ? spec.marginPercent / 100 : 1;
     let floating = 0;
     let usedMargin = 0;
     for (const pos of this.positions.values()) {
       floating += pos.profit + pos.swap;
       usedMargin +=
-        (pos.volume * DEFAULT_XAUUSD_SPEC.contractSize * pos.entryPrice) / this.leverage;
+        ((pos.volume * spec.contractSize * pos.entryPrice) / this.leverage) * marginFactor;
     }
     const equity = Number((this.balance + floating).toFixed(2));
     const roundedMargin = Number(usedMargin.toFixed(2));
@@ -199,6 +216,7 @@ export class SandboxBrokerAdapter implements IBrokerAdapter {
   async getInstrumentSpec(symbol: string): Promise<InstrumentSpec> {
     return {
       ...DEFAULT_XAUUSD_SPEC,
+      ...this.specOverride,
       symbol,
       commissionPerLotRoundTurn: this.commissionPerLot,
     };
@@ -225,7 +243,91 @@ export class SandboxBrokerAdapter implements IBrokerAdapter {
       };
     }
 
+    const spec = await this.getInstrumentSpec(req.symbol);
+    if (spec.tradeMode === 'disabled' || spec.tradeMode === 'close_only') {
+      return {
+        confirmed: false,
+        executionId: req.executionId,
+        brokerOrderId: '',
+        brokerDealId: '',
+        fillPrice: 0,
+        commission: 0,
+        timestamp: Date.now(),
+        error: `Rejected: instrument trade_mode=${spec.tradeMode}`,
+      };
+    }
+
+    const step = Math.max(0.0001, spec.volumeStep);
+    const stepRatio = req.volume / step;
+    const stepMisaligned = Math.abs(stepRatio - Math.round(stepRatio)) > 1e-4;
+    if (
+      !Number.isFinite(req.volume) ||
+      req.volume < spec.volumeMin - 1e-9 ||
+      req.volume > spec.volumeMax + 1e-9 ||
+      stepMisaligned
+    ) {
+      return {
+        confirmed: false,
+        executionId: req.executionId,
+        brokerOrderId: '',
+        brokerDealId: '',
+        fillPrice: 0,
+        commission: 0,
+        timestamp: Date.now(),
+        error: `Rejected: invalid volume ${req.volume} (min=${spec.volumeMin}, max=${spec.volumeMax}, step=${spec.volumeStep})`,
+      };
+    }
+
     const fillPrice = req.direction === 'BUY' ? currentTick.ask : currentTick.bid;
+    const minStopDist = spec.stopsLevelPoints * spec.tickSize;
+    if (req.stopLoss > 0) {
+      const dist = req.direction === 'BUY' ? fillPrice - req.stopLoss : req.stopLoss - fillPrice;
+      if (dist < minStopDist - 1e-9) {
+        return {
+          confirmed: false,
+          executionId: req.executionId,
+          brokerOrderId: '',
+          brokerDealId: '',
+          fillPrice: 0,
+          commission: 0,
+          timestamp: Date.now(),
+          error: `Rejected: StopLoss ${req.stopLoss} violates broker stops_level (${spec.stopsLevelPoints} pts)`,
+        };
+      }
+    }
+    if (req.takeProfit > 0) {
+      const dist = req.direction === 'BUY' ? req.takeProfit - fillPrice : fillPrice - req.takeProfit;
+      if (dist < minStopDist - 1e-9) {
+        return {
+          confirmed: false,
+          executionId: req.executionId,
+          brokerOrderId: '',
+          brokerDealId: '',
+          fillPrice: 0,
+          commission: 0,
+          timestamp: Date.now(),
+          error: `Rejected: TakeProfit ${req.takeProfit} violates broker stops_level (${spec.stopsLevelPoints} pts)`,
+        };
+      }
+    }
+
+    const acct = await this.getAccountInfo();
+    const marginFactor = spec.marginPercent && spec.marginPercent > 0 ? spec.marginPercent / 100 : 1;
+    const requiredMargin =
+      ((req.volume * spec.contractSize * fillPrice) / Math.max(1, this.leverage)) * marginFactor;
+    if (acct.freeMargin + 1e-6 < requiredMargin) {
+      return {
+        confirmed: false,
+        executionId: req.executionId,
+        brokerOrderId: '',
+        brokerDealId: '',
+        fillPrice: 0,
+        commission: 0,
+        timestamp: Date.now(),
+        error: `Rejected: insufficient free margin ($${acct.freeMargin.toFixed(2)} < required $${requiredMargin.toFixed(2)})`,
+      };
+    }
+
     const brokerOrderId = `SBX-ORD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     const brokerDealId = `SBX-DEAL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     const commission = Number((this.commissionPerLot * req.volume).toFixed(2));
@@ -246,7 +348,7 @@ export class SandboxBrokerAdapter implements IBrokerAdapter {
             ? currentTick.bid - fillPrice
             : fillPrice - currentTick.ask) *
           req.volume *
-          DEFAULT_XAUUSD_SPEC.contractSize
+          spec.contractSize
         ).toFixed(2)
       ),
       swap: 0,

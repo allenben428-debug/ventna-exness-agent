@@ -109,10 +109,10 @@ export const VerificationPanel: React.FC<Props> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-800">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
-              End-to-End &amp; Microstructure Verification Suite ({passedCount}/{tests.length || 22} Passed)
+              End-to-End &amp; Recovery Verification Suite ({passedCount}/{tests.length || 46} Passed)
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Executes real order, basket profit, partial failure recovery, WebSocket reconnect, drawdown, feature engine, decision validation, and execution gate checks
+              Executes order, strict $0.50/0.01L basket profit, $1+ capital-adaptive sizing, permanent 24/7 aggressive operation, partial failure recovery, WebSocket reconnect, market close/reopen, HTTP 429 recovery, news expiration, crash recovery, offline autonomy, and intelligent loss-recovery checks
             </p>
           </div>
           <button
@@ -121,13 +121,13 @@ export const VerificationPanel: React.FC<Props> = ({
             disabled={!canControl || runningTests}
             className="px-4 py-2 text-xs font-semibold rounded-md bg-amber-500 text-slate-950 hover:bg-amber-400 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
           >
-            {runningTests ? 'Running Verification...' : `Run All ${tests.length || 22} Verification Tests`}
+            {runningTests ? 'Running Verification...' : `Run All ${tests.length || 44} Verification Tests`}
           </button>
         </div>
 
         {tests.length === 0 ? (
           <div className="py-8 text-center text-xs text-slate-400">
-            Unlock operator controls and click "Run All 22 Verification Tests" to generate verified test evidence.
+            Unlock operator controls and click "Run All 44 Verification Tests" to generate verified test evidence.
           </div>
         ) : (
           <div className="mt-4 overflow-x-auto">

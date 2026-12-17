@@ -1,17 +1,29 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BasketPanel } from './components/BasketPanel.tsx';
 import { CandlestickChart } from './components/CandlestickChart.tsx';
+import { LossIntelligencePanel } from './components/LossIntelligencePanel.tsx';
 import { MarketIntelligencePanel } from './components/MarketIntelligencePanel.tsx';
 import { MarketStructurePanel } from './components/MarketStructurePanel.tsx';
+import { OfflineNotificationsPanel } from './components/OfflineNotificationsPanel.tsx';
+import { RecoveryStatusPanel } from './components/RecoveryStatusPanel.tsx';
 import { RiskConfigPanel } from './components/RiskConfigPanel.tsx';
 import { VerificationPanel } from './components/VerificationPanel.tsx';
 import {
+  getLastSeenNotificationAt,
   readCachedSnapshot,
   resilientFetch,
+  setLastSeenNotificationAt,
   writeCachedSnapshot,
   wsStreamUrl,
 } from './lib/api.ts';
-import type { EngineSnapshot, RiskConfig, Timeframe, TradingMode } from './types.ts';
+import type {
+  EngineSnapshot,
+  NotificationEntry,
+  ReconnectSyncPayload,
+  RiskConfig,
+  Timeframe,
+  TradingMode,
+} from './types.ts';
 
 type NavTab = 'overview' | 'positions' | 'strategy' | 'verification' | 'deployment';
 
@@ -99,6 +111,10 @@ export default function App() {
   const [initialLoading, setInitialLoading] = useState(() => !readCachedSnapshot());
   const [runningTests, setRunningTests] = useState(false);
   const [probingExness, setProbingExness] = useState(false);
+  const [reconnectSync, setReconnectSync] = useState<ReconnectSyncPayload | null>(null);
+  const [liveNotifications, setLiveNotifications] = useState<NotificationEntry[]>(
+    () => readCachedSnapshot()?.notifications ?? []
+  );
 
   const wsRef = useRef<WebSocket | null>(null);
   const lastLiveFrameAtRef = useRef<number>(0);
@@ -106,9 +122,43 @@ export default function App() {
   const applyLiveSnapshot = useCallback((next: EngineSnapshot) => {
     lastLiveFrameAtRef.current = Date.now();
     setSnapshot(next);
+    if (Array.isArray(next.notifications) && next.notifications.length > 0) {
+      setLiveNotifications((prev) => {
+        const merged = new Map<string, NotificationEntry>();
+        for (const n of next.notifications!) {
+          merged.set(`${n.id ?? ''}-${n.timestamp}-${n.title}`, n);
+        }
+        for (const n of prev) {
+          const k = `${n.id ?? ''}-${n.timestamp}-${n.title}`;
+          if (!merged.has(k)) merged.set(k, n);
+        }
+        return Array.from(merged.values())
+          .sort((a, b) => b.timestamp - a.timestamp)
+          .slice(0, 50);
+      });
+    }
     setUsingCachedData(false);
     setInitialLoading(false);
     writeCachedSnapshot(next);
+  }, []);
+
+  const acknowledgeCatchUp = useCallback(async () => {
+    const now = Date.now();
+    setLastSeenNotificationAt(now);
+    setReconnectSync(null);
+    try {
+      await resilientFetch(
+        '/api/notifications/ack',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ seenAt: now }),
+        },
+        { timeoutMs: 5000, retries: 0 }
+      );
+    } catch {
+      // watermark already persisted locally
+    }
   }, []);
 
   const fetchAuthStatus = useCallback(async (currentToken: string | null) => {
@@ -171,7 +221,7 @@ export default function App() {
         // ignore close error
       }
 
-      const ws = new WebSocket(wsStreamUrl());
+      const ws = new WebSocket(wsStreamUrl(getLastSeenNotificationAt()));
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -183,9 +233,44 @@ export default function App() {
 
       ws.onmessage = (evt) => {
         try {
-          const msg = JSON.parse(evt.data as string) as { type: string; data: EngineSnapshot };
+          const msg = JSON.parse(evt.data as string) as
+            | { type: 'snapshot'; data: EngineSnapshot }
+            | { type: 'reconnect_sync'; data: ReconnectSyncPayload }
+            | { type: 'notification'; data: NotificationEntry };
+
           if (msg.type === 'snapshot' && msg.data) {
             applyLiveSnapshot(msg.data);
+          } else if (msg.type === 'reconnect_sync' && msg.data) {
+            if (
+              msg.data.missedNotifications.length > 0 ||
+              msg.data.offlineDurationMs >= 10_000
+            ) {
+              setReconnectSync(msg.data);
+            }
+            if (msg.data.missedNotifications.length > 0) {
+              setLiveNotifications((prev) => {
+                const merged = new Map<string, NotificationEntry>();
+                for (const n of msg.data.missedNotifications) {
+                  merged.set(`${n.id ?? ''}-${n.timestamp}-${n.title}`, n);
+                }
+                for (const n of prev) {
+                  const k = `${n.id ?? ''}-${n.timestamp}-${n.title}`;
+                  if (!merged.has(k)) merged.set(k, n);
+                }
+                return Array.from(merged.values())
+                  .sort((a, b) => b.timestamp - a.timestamp)
+                  .slice(0, 50);
+              });
+            }
+          } else if (msg.type === 'notification' && msg.data) {
+            setLiveNotifications((prev) => {
+              const key = `${msg.data.id ?? ''}-${msg.data.timestamp}-${msg.data.title}`;
+              if (prev.some((n) => `${n.id ?? ''}-${n.timestamp}-${n.title}` === key)) {
+                return prev;
+              }
+              return [msg.data, ...prev].slice(0, 50);
+            });
+            setLastSeenNotificationAt(msg.data.timestamp);
           }
         } catch {
           // ignore malformed frames
@@ -473,6 +558,23 @@ export default function App() {
             <span className="font-mono">
               State: <strong className="text-slate-200">{snapshot?.state ?? 'INITIALIZING'}</strong>
             </span>
+            {snapshot?.recoveryStatus && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono">
+                  Recovery:{' '}
+                  <strong
+                    className={
+                      snapshot.recoveryStatus.state === 'RUNNING'
+                        ? 'text-emerald-400'
+                        : 'text-amber-400'
+                    }
+                  >
+                    {snapshot.recoveryStatus.state}
+                  </strong>
+                </span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span className="font-mono">
               Dir:{' '}
@@ -590,6 +692,25 @@ export default function App() {
             Emergency Risk Control Active: {snapshot.emergencyReason}
           </div>
         )}
+
+        {reconnectSync && (reconnectSync.missedNotifications.length > 0 || reconnectSync.offlineDurationMs >= 10_000) && (
+          <div className="max-w-[1440px] mx-auto px-6 py-2.5 border-t border-amber-500/40 bg-amber-500/10 text-xs flex flex-wrap items-center justify-between gap-3">
+            <div className="text-amber-200">
+              <span className="font-semibold">24/7 Backend Reconnect Catch-Up:</span>{' '}
+              {reconnectSync.missedNotifications.length} autonomous event(s) logged while offline · Live Engine{' '}
+              <span className="font-mono text-amber-300">{reconnectSync.liveStatus.state}</span> · Open{' '}
+              <span className="font-mono text-amber-300">{reconnectSync.liveStatus.openPositionsCount}</span> · Equity{' '}
+              <span className="font-mono text-amber-300">${reconnectSync.liveStatus.equity.toFixed(2)}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void acknowledgeCatchUp()}
+              className="px-2.5 py-1 rounded bg-amber-500 text-slate-950 font-semibold hover:bg-amber-400 whitespace-nowrap shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Mobile Tab Selector */}
@@ -666,7 +787,11 @@ export default function App() {
               {sig ? `${sig.direction} (${sig.confidence}/100)` : 'HOLD'}
             </div>
             <div className="mt-1 text-[11px] text-slate-400 font-mono tabular-nums truncate">
-              Next Lot {snapshot?.lotSizing ? `${snapshot.lotSizing.finalLotSize.toFixed(2)}` : '—'} · B:{sig?.buyConfidence ?? 0} S:{sig?.sellConfidence ?? 0}
+              Next Lot{' '}
+              {snapshot?.lotSizing
+                ? `${snapshot.lotSizing.effectiveOrdersCount ?? snapshot.lotSizing.simultaneousOrdersCount}×${snapshot.lotSizing.finalLotSize.toFixed(snapshot.lotSizing.finalLotSize > 0 && snapshot.lotSizing.finalLotSize < 0.01 ? 3 : 2)}`
+                : '—'}{' '}
+              · B:{sig?.buyConfidence ?? 0} S:{sig?.sellConfidence ?? 0}
             </div>
           </div>
 
@@ -725,10 +850,12 @@ export default function App() {
                 <section className="bg-[#111827] border border-slate-800 rounded-lg p-5">
                   <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                     <h2 className="text-base font-semibold text-slate-100">
-                      Balance-Based Lot Sizing
+                      Capital-Adaptive Sizing ($1+)
                     </h2>
                     <span className="text-xs font-mono text-amber-400 tabular-nums">
-                      {snapshot?.lotSizing ? `${snapshot.lotSizing.finalLotSize.toFixed(2)} lot` : '—'}
+                      {snapshot?.lotSizing
+                        ? `${snapshot.lotSizing.effectiveOrdersCount ?? snapshot.lotSizing.simultaneousOrdersCount}× ${snapshot.lotSizing.finalLotSize.toFixed(snapshot.lotSizing.finalLotSize > 0 && snapshot.lotSizing.finalLotSize < 0.01 ? 3 : 2)} lot`
+                        : '—'}
                     </span>
                   </div>
                   <div className="mt-3 grid grid-cols-2 gap-y-2.5 gap-x-4 text-xs font-mono tabular-nums">
@@ -830,6 +957,25 @@ export default function App() {
               neverIdleStatus={snapshot?.neverIdleStatus}
               onCloseAll={() => setPendingConfirmAction('close-all')}
             />
+
+            <RecoveryStatusPanel
+              recovery={snapshot?.recoveryStatus}
+              canControl={canControl}
+              compact
+              onTriggerRecover={async () => {
+                await authorizedPost('/api/recovery/recover');
+              }}
+            />
+
+            <LossIntelligencePanel lossIntelligence={snapshot?.lossIntelligence} compact />
+
+            <OfflineNotificationsPanel
+              notifications={liveNotifications}
+              offlineStats={snapshot?.offlineStats}
+              reconnectSync={reconnectSync}
+              onAcknowledgeCatchUp={() => void acknowledgeCatchUp()}
+              compact
+            />
           </>
         )}
 
@@ -858,6 +1004,8 @@ export default function App() {
               neverIdleStatus={snapshot?.neverIdleStatus}
               onCloseAll={() => setPendingConfirmAction('close-all')}
             />
+
+            <LossIntelligencePanel lossIntelligence={snapshot?.lossIntelligence} />
 
             {/* Open Positions Table */}
             <section className="bg-[#111827] border border-slate-800 rounded-lg p-5">
@@ -1057,59 +1205,76 @@ export default function App() {
         )}
 
         {tab === 'deployment' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <section className="bg-[#111827] border border-slate-800 rounded-lg p-5">
-              <h2 className="text-base font-semibold text-slate-100 pb-3 border-b border-slate-800">
-                VENTNA Autonomous Architecture &amp; Network Resilience
-              </h2>
-              <div className="mt-4 text-xs text-slate-300 flex flex-col gap-3 leading-relaxed">
-                <p>
-                  The autonomous trading engine runs inside a persistent Node.js backend worker with SQLite WAL persistence (<span className="font-mono text-amber-400">{snapshot?.workerId ?? 'worker-pending'}</span>) so XAUUSD analysis and Exness execution continue even when your browser closes or mobile internet drops.
-                </p>
-                <div className="p-3 rounded bg-[#090D16] border border-slate-800 font-mono text-[11px] text-slate-300">
-                  <div>1. Auto-Configured Hosting &amp; Same-Origin Routing</div>
-                  <div className="text-slate-400">   Zero VITE_API_BASE_URL or CORS_ORIGIN env setup needed</div>
-                  <div className="mt-2">2. Passcode-Only Access (No Google Sign-In Required)</div>
-                  <div className="text-slate-400">   Free passcode unlock + persistent SQLite session verification</div>
-                  <div className="mt-2">3. Poor-Internet &amp; Offline Resilience</div>
-                  <div className="text-slate-400">   Exponential WS backoff, HTTP ?lite=1 fallback, backpressure guard &amp; local cache</div>
-                  <div className="mt-2">4. Direct Exness Public Trader API (No MT5)</div>
-                  <div className="text-slate-400">   Ed25519 signed REST + /ws/ticks &amp; /ws/events (M1, M3, M5, M10, M15)</div>
-                </div>
-              </div>
-            </section>
+          <div className="flex flex-col gap-6">
+            <OfflineNotificationsPanel
+              notifications={liveNotifications}
+              offlineStats={snapshot?.offlineStats}
+              reconnectSync={reconnectSync}
+              onAcknowledgeCatchUp={() => void acknowledgeCatchUp()}
+            />
 
-            <section className="bg-[#111827] border border-slate-800 rounded-lg p-5">
-              <h2 className="text-base font-semibold text-slate-100 pb-3 border-b border-slate-800">
-                State Transitions &amp; Audit Ledger
-              </h2>
-              <div className="mt-3 max-h-[380px] overflow-y-auto divide-y divide-slate-800/70 text-xs font-mono">
-                {(snapshot?.auditLogs ?? []).slice(0, 35).map((log, i) => (
-                  <div key={log.id ?? i} className="py-2 flex flex-col gap-0.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span
-                        className={
-                          log.level === 'ERROR'
-                            ? 'text-rose-400'
-                            : log.level === 'EXECUTION'
-                            ? 'text-emerald-400'
-                            : log.level === 'WARN'
-                            ? 'text-amber-400'
-                            : 'text-sky-400'
-                        }
-                      >
-                        {log.level} · {log.category}
-                      </span>
-                      <span className="text-slate-500">
-                        {new Date(log.timestamp).toISOString().slice(11, 19)}
-                      </span>
-                    </div>
-                    <div className="text-slate-200 font-sans">{log.message}</div>
-                    {log.details && <div className="text-slate-400 text-[11px]">{log.details}</div>}
+            <RecoveryStatusPanel
+              recovery={snapshot?.recoveryStatus}
+              canControl={canControl}
+              onTriggerRecover={async () => {
+                await authorizedPost('/api/recovery/recover');
+              }}
+            />
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <section className="bg-[#111827] border border-slate-800 rounded-lg p-5">
+                <h2 className="text-base font-semibold text-slate-100 pb-3 border-b border-slate-800">
+                  VENTNA Autonomous Architecture &amp; Network Resilience
+                </h2>
+                <div className="mt-4 text-xs text-slate-300 flex flex-col gap-3 leading-relaxed">
+                  <p>
+                    The autonomous trading engine and 13-state Recovery Controller run inside a persistent Node.js backend worker with SQLite WAL persistence (<span className="font-mono text-amber-400">{snapshot?.workerId ?? 'worker-pending'}</span>) so XAUUSD analysis, position protection, and automatic recovery continue even when Chrome closes or your phone is offline.
+                  </p>
+                  <div className="p-3 rounded bg-[#090D16] border border-slate-800 font-mono text-[11px] text-slate-300">
+                    <div>1. Auto-Configured Hosting &amp; Same-Origin Routing</div>
+                    <div className="text-slate-400">   Zero VITE_API_BASE_URL or CORS_ORIGIN env setup needed</div>
+                    <div className="mt-2">2. Passcode-Only Access (No Google Sign-In Required)</div>
+                    <div className="text-slate-400">   Free passcode unlock + persistent SQLite session verification</div>
+                    <div className="mt-2">3. Autonomous Auto-Restart &amp; 429 / Market / News Recovery</div>
+                    <div className="text-slate-400">   Respects Retry-After, exponential backoff+jitter, weekend/rollover open detection</div>
+                    <div className="mt-2">4. Direct Exness Public Trader API (No MT5)</div>
+                    <div className="text-slate-400">   Ed25519 signed REST + /ws/ticks &amp; /ws/events (M1, M3, M5, M10, M15, H1, H4)</div>
                   </div>
-                ))}
-              </div>
-            </section>
+                </div>
+              </section>
+
+              <section className="bg-[#111827] border border-slate-800 rounded-lg p-5">
+                <h2 className="text-base font-semibold text-slate-100 pb-3 border-b border-slate-800">
+                  State Transitions &amp; Audit Ledger
+                </h2>
+                <div className="mt-3 max-h-[380px] overflow-y-auto divide-y divide-slate-800/70 text-xs font-mono">
+                  {(snapshot?.auditLogs ?? []).slice(0, 35).map((log, i) => (
+                    <div key={log.id ?? i} className="py-2 flex flex-col gap-0.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span
+                          className={
+                            log.level === 'ERROR'
+                              ? 'text-rose-400'
+                              : log.level === 'EXECUTION'
+                              ? 'text-emerald-400'
+                              : log.level === 'WARN'
+                              ? 'text-amber-400'
+                              : 'text-sky-400'
+                          }
+                        >
+                          {log.level} · {log.category}
+                        </span>
+                        <span className="text-slate-500">
+                          {new Date(log.timestamp).toISOString().slice(11, 19)}
+                        </span>
+                      </div>
+                      <div className="text-slate-200 font-sans">{log.message}</div>
+                      {log.details && <div className="text-slate-400 text-[11px]">{log.details}</div>}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
           </div>
         )}
       </main>

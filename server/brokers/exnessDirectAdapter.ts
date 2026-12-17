@@ -65,6 +65,12 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
   private cooldownUntilMs = 0;
   private lastSnapshotSyncAt = 0;
   private lastAccountDetailsSyncAt = 0;
+  private lastLimitsSyncAt = 0;
+  private lastInstrumentSyncAt = 0;
+  private rateLimitStrikes = 0;
+  private marketClosed = false;
+  private marketClosedReason: string | null = null;
+  private lastApiError: string | null = null;
   private cachedAcctDetails: unknown = null;
   private refreshPromise: Promise<void> | null = null;
   private claimedPositionIds = new Set<string>();
@@ -82,33 +88,161 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
     this.privateSeed = extractEd25519Seed(apiSecretHex);
   }
 
+  private parseRetryAfterMs(err: unknown): number | null {
+    if (!err || typeof err !== 'object') return null;
+    const anyErr = err as {
+      retryAfter?: number | string;
+      retry_after?: number | string;
+      headers?: Record<string, string | undefined>;
+      response?: { headers?: Record<string, string | undefined> };
+      message?: string;
+      error_message?: string;
+    };
+    const rawHeader =
+      anyErr.retryAfter ??
+      anyErr.retry_after ??
+      anyErr.headers?.['retry-after'] ??
+      anyErr.headers?.['Retry-After'] ??
+      anyErr.response?.headers?.['retry-after'] ??
+      anyErr.response?.headers?.['Retry-After'];
+    if (rawHeader !== undefined && rawHeader !== null) {
+      const asNum = Number(rawHeader);
+      if (Number.isFinite(asNum) && asNum > 0) {
+        return Math.round(asNum * 1000);
+      }
+      const parsedDate = Date.parse(String(rawHeader));
+      if (Number.isFinite(parsedDate) && parsedDate > Date.now()) {
+        return parsedDate - Date.now();
+      }
+    }
+    const text = `${anyErr.error_message || ''} ${anyErr.message || ''}`;
+    const match = text.match(/retry[- ]after[:\s]+(\d+)\s*(?:s|sec|seconds)?/i);
+    if (match && Number(match[1]) > 0) {
+      return Number(match[1]) * 1000;
+    }
+    return null;
+  }
+
+  private computeRateLimitCooldownMs(err: unknown): number {
+    const retryAfterMs = this.parseRetryAfterMs(err);
+    if (retryAfterMs !== null && retryAfterMs > 0) {
+      return Math.min(600_000, retryAfterMs + 750);
+    }
+    this.rateLimitStrikes = Math.min(this.rateLimitStrikes + 1, 6);
+    const baseMs = Math.min(300_000, 15_000 * Math.pow(2, this.rateLimitStrikes - 1));
+    const jitter = Math.round((Math.random() - 0.3) * 0.25 * baseMs);
+    return Math.max(8_000, Math.min(300_000, baseMs + jitter));
+  }
+
+  private classifyAndRecordError(err: unknown, context: string): void {
+    const msg =
+      err instanceof ExnessApiError
+        ? `Exness ${err.httpStatus} (${err.code}): ${err.error_message || err.message}`
+        : err instanceof Error
+        ? err.message
+        : String(err);
+    this.lastApiError = `${context}: ${msg}`;
+
+    if (err instanceof ExnessApiError) {
+      const code = Number(err.code);
+      if (err.httpStatus === 429 || code === 3015 || code === 1) {
+        const waitMs = this.computeRateLimitCooldownMs(err);
+        this.cooldownUntilMs = Math.max(this.cooldownUntilMs, Date.now() + waitMs);
+        appendAuditLog(
+          'WARN',
+          'EXNESS_RATE_LIMIT',
+          `HTTP ${err.httpStatus} / code ${code} in ${context} — backing off ${Math.ceil(waitMs / 1000)}s`,
+          msg
+        );
+        this.emit('rate_limit', {
+          cooldownUntilMs: this.cooldownUntilMs,
+          waitMs,
+          httpStatus: err.httpStatus,
+          code,
+          message: msg,
+        });
+        return;
+      }
+
+      if (
+        code === 4001 ||
+        code === 4002 ||
+        code === 4003 ||
+        code === 4004 ||
+        /market.*clos|session.*clos|no.*quote|trade.*disabled/i.test(msg)
+      ) {
+        this.marketClosed = true;
+        this.marketClosedReason = msg;
+        this.emit('market_closed', { reason: msg, code });
+        return;
+      }
+
+      if (err.httpStatus === 401 || err.httpStatus === 403 || code === 1000 || code === 1001 || code === 1002) {
+        this.connected = false;
+        this.emit('connection_lost', { reason: `Session/auth error: ${msg}`, authExpired: true });
+        return;
+      }
+    }
+
+    if (/ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|fetch failed|socket|network|timeout|502|503|504/i.test(msg)) {
+      this.connected = false;
+      this.emit('connection_lost', { reason: msg, authExpired: false });
+    }
+  }
+
   isRateLimited(): boolean {
     if (this.cooldownUntilMs > 0 && Date.now() >= this.cooldownUntilMs) {
       this.cooldownUntilMs = 0;
-      appendAuditLog('INFO', 'EXNESS_LIMIT_REFRESH', 'Exness API rate-limit cooldown expired — automatically refreshing limits and reconnecting');
+      this.rateLimitStrikes = 0;
+      appendAuditLog(
+        'INFO',
+        'EXNESS_LIMIT_REFRESH',
+        'Exness API rate-limit cooldown expired — ready to refresh limits and reconnect'
+      );
     }
     return Date.now() < this.cooldownUntilMs;
+  }
+
+  getCooldownUntilMs(): number {
+    return this.isRateLimited() ? this.cooldownUntilMs : 0;
   }
 
   getCooldownRemainingSec(): number {
     return Math.max(0, Math.ceil((this.cooldownUntilMs - Date.now()) / 1000));
   }
 
-  async autoRefreshLimitsAndConnection(): Promise<boolean> {
-    if (this.cooldownUntilMs > 0 && Date.now() >= this.cooldownUntilMs) {
-      this.cooldownUntilMs = 0;
+  getRestRateLimitPerMin(): number {
+    return this.restRateLimitPerMin;
+  }
+
+  getMarketClosedState(): { closed: boolean; reason: string | null } {
+    return { closed: this.marketClosed, reason: this.marketClosedReason };
+  }
+
+  async autoRefreshLimitsAndConnection(force = false): Promise<boolean> {
+    if (this.isRateLimited()) {
+      return false;
+    }
+    const now = Date.now();
+    if (!force && this.connected && this.tradingClient && now - this.lastLimitsSyncAt < 60_000) {
+      return true;
     }
     try {
-      await this.syncLimits();
       if (!this.connected || !this.tradingClient) {
         return await this.connect();
       }
+      await this.syncLimits(true);
       await this.refreshSnapshot(true);
+      if (now - this.lastInstrumentSyncAt > 120_000) {
+        await this.getInstrumentSpec(this.resolvedSymbol).catch(() => {});
+      }
+      this.marketClosed = false;
+      this.marketClosedReason = null;
+      this.rateLimitStrikes = 0;
+      this.connected = true;
       return true;
     } catch (err) {
-      if (err instanceof ExnessApiError && err.httpStatus === 429) {
-        this.cooldownUntilMs = Date.now() + 120_000;
-      }
+      this.classifyAndRecordError(err, 'autoRefreshLimitsAndConnection');
       return false;
     }
   }
@@ -129,8 +263,24 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
     return this.bidAskCandlesSupported;
   }
 
+  getCachedInstrumentSpec(): InstrumentSpec | null {
+    return this.cachedInstrument ? { ...this.cachedInstrument } : null;
+  }
+
   private normalizePrice(value: number): string {
     return Number(value).toFixed(this.pointDigits);
+  }
+
+  private getVolumeDecimals(step = this.cachedInstrument?.volumeStep || 0.01): number {
+    if (!Number.isFinite(step) || step <= 0 || step >= 1) return 2;
+    const str = step.toFixed(6).replace(/0+$/, '');
+    const dot = str.indexOf('.');
+    return dot >= 0 ? Math.max(2, Math.min(4, str.length - dot - 1)) : 2;
+  }
+
+  private formatVolume(volume: number, step = this.cachedInstrument?.volumeStep || 0.01): string {
+    const decimals = this.getVolumeDecimals(step);
+    return Number(volume).toFixed(decimals);
   }
 
   async connect(): Promise<boolean> {
@@ -186,6 +336,10 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
       await this.startWebSockets();
 
       this.connected = true;
+      this.marketClosed = false;
+      this.marketClosedReason = null;
+      this.rateLimitStrikes = 0;
+      this.cooldownUntilMs = 0;
       appendAuditLog(
         'INFO',
         'EXNESS_API',
@@ -195,9 +349,7 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
       return true;
     } catch (err) {
       this.connected = false;
-      if (err instanceof ExnessApiError && err.httpStatus === 429) {
-        this.cooldownUntilMs = Date.now() + 270_000;
-      }
+      this.classifyAndRecordError(err, 'connect');
       throw err;
     }
   }
@@ -210,16 +362,18 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
     this.connected = false;
   }
 
-  private async syncLimits(): Promise<void> {
-    if (!this.tradingClient) return;
+  private async syncLimits(force = false): Promise<void> {
+    if (!this.tradingClient || this.isRateLimited()) return;
+    if (!force && Date.now() - this.lastLimitsSyncAt < 60_000) return;
     try {
       const limits = await this.tradingClient.configuration.getLimits(this.accountId as never);
       const parsed = parseRestRateLimitPerMin(limits.limits?.rest?.global_account_rate);
       if (parsed.perMin !== null) {
         this.restRateLimitPerMin = parsed.perMin;
       }
-    } catch {
-      // keep safe default rate limit
+      this.lastLimitsSyncAt = Date.now();
+    } catch (err) {
+      this.classifyAndRecordError(err, 'syncLimits');
     }
   }
 
@@ -233,6 +387,8 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
     const events = this.tradingClient.createEventsClient(this.accountId as never);
 
     ticks.on('tick', (rawTick) => {
+      this.marketClosed = false;
+      this.marketClosedReason = null;
       const bid = Number(rawTick.bid);
       const ask = Number(rawTick.ask);
       const ts = rawTick.timestamp ? Date.parse(rawTick.timestamp) : Date.now();
@@ -297,6 +453,17 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
       this.refreshSnapshot().catch(() => {});
     });
 
+    events.on('instrument_event', (evt) => {
+      const cond = evt.payload;
+      if (!cond || (cond.instrument !== this.resolvedSymbol && !String(cond.instrument || '').toUpperCase().startsWith('XAUUSD'))) {
+        return;
+      }
+      const spec = this.parseInstrumentCondition(cond, cond.instrument || this.resolvedSymbol);
+      this.cachedInstrument = spec;
+      this.lastInstrumentSyncAt = Date.now();
+      this.emit('instrument_updated', spec);
+    });
+
     events.on('error', (err) => {
       appendAuditLog('WARN', 'EXNESS_WS_EVENTS', `Events WS message error: ${JSON.stringify(err)}`);
     });
@@ -313,7 +480,7 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
   }
 
   async fetchHistoricalCandles(timeframe: Timeframe, count = 150): Promise<Candle[]> {
-    if (!this.tradingClient) return [];
+    if (!this.tradingClient || this.isRateLimited()) return [];
     const now = new Date();
     const lookbackMin =
       timeframe === 'M1'
@@ -324,7 +491,11 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
         ? 1000
         : timeframe === 'M10'
         ? 2000
-        : 3000;
+        : timeframe === 'M15'
+        ? 3000
+        : timeframe === 'H1'
+        ? 7200
+        : 28800;
     const from = new Date(now.getTime() - lookbackMin * 60_000).toISOString();
 
     let res;
@@ -533,10 +704,10 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
         };
 
         this.applyTradingSnapshot(snap);
+        this.rateLimitStrikes = 0;
+        this.connected = true;
       } catch (err) {
-        if (err instanceof ExnessApiError && (err.httpStatus === 429 || Number(err.code) === 3015)) {
-          this.cooldownUntilMs = Date.now() + 8_000;
-        }
+        this.classifyAndRecordError(err, 'refreshSnapshot');
         throw err;
       } finally {
         this.refreshPromise = null;
@@ -549,8 +720,9 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
     if (!this.cachedAccount) {
       await this.refreshSnapshot();
     }
-    return (
-      this.cachedAccount || {
+    return this.cachedAccount
+      ? { ...this.cachedAccount }
+      : {
         accountId: this.accountId,
         broker: 'Exness',
         server: this.accessPointUrl || this.discoveryBaseUrl,
@@ -565,24 +737,50 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
         isDemo: false,
         connected: this.connected,
         lastSyncedAt: Date.now(),
-      }
-    );
+      };
   }
 
-  async getInstrumentSpec(symbol: string): Promise<InstrumentSpec> {
-    if (!this.tradingClient) {
-      throw new Error('Exness trading client not connected');
-    }
-    const targetSym = symbol === 'XAUUSD' ? this.resolvedSymbol : symbol;
-    const cond = await this.tradingClient.configuration.getInstrumentCondition(
-      this.accountId as never,
-      targetSym as never
-    );
-    const resolved = cond.instrument || targetSym;
+  private parseInstrumentCondition(
+    cond: {
+      instrument?: string;
+      description?: string;
+      point_digits?: number;
+      contract_size?: string | null;
+      volume_min?: string | null;
+      volume_max?: string | null;
+      volume_step?: string | null;
+      margin_percent?: string | null;
+      calc_mode?: string;
+      trade_mode?: string;
+      exec_mode?: string;
+      swap_long?: string | null;
+      swap_short?: string | null;
+      commission_settings?: { commission_value?: { amount?: string } };
+      stops_level?: number | string;
+      stop_level?: number | string;
+    },
+    fallbackSymbol: string
+  ): InstrumentSpec {
+    const resolved = cond.instrument || fallbackSymbol;
     this.pointDigits = resolved.toUpperCase().includes('XAUUSD')
       ? Math.max(3, cond.point_digits ?? 3)
       : (cond.point_digits ?? 2);
-    const spec: InstrumentSpec = {
+    if (cond.exec_mode === 'instant' || cond.exec_mode === 'market') {
+      this.executionMode = cond.exec_mode;
+    }
+    const rawStops = cond.stops_level ?? cond.stop_level;
+    const stopsLevelPoints =
+      rawStops !== undefined && rawStops !== null && Number.isFinite(Number(rawStops))
+        ? Math.max(0, Math.round(Number(rawStops)))
+        : 20;
+    const rawMarginPct =
+      cond.margin_percent !== undefined && cond.margin_percent !== null && Number(cond.margin_percent) > 0
+        ? Number(cond.margin_percent)
+        : 1;
+    // Exness Public Trader API reports margin_percent as a multiplier ratio ("1" = 100% standard margin),
+    // verified live against Demo 11001308369 ($3.68 used margin for 0.01L XAUUSD @ 3679.542, 1:1000).
+    const marginPercent = rawMarginPct <= 10 ? rawMarginPct * 100 : rawMarginPct;
+    return {
       symbol: resolved,
       description: cond.description || 'Gold vs US Dollar',
       digits: this.pointDigits,
@@ -594,9 +792,30 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
       commissionPerLotRoundTurn: Number(cond.commission_settings?.commission_value?.amount || 0),
       swapLongPerLot: Number(cond.swap_long || 0),
       swapShortPerLot: Number(cond.swap_short || 0),
-      stopsLevelPoints: 20,
+      stopsLevelPoints,
+      marginPercent,
+      calcMode: cond.calc_mode || 'cfd_leverage',
+      tradeMode: cond.trade_mode || 'enabled',
+      execMode: cond.exec_mode || this.executionMode,
     };
+  }
+
+  async getInstrumentSpec(symbol: string): Promise<InstrumentSpec> {
+    if (!this.tradingClient) {
+      throw new Error('Exness trading client not connected');
+    }
+    const targetSym = symbol === 'XAUUSD' ? this.resolvedSymbol : symbol;
+    const cond = await this.tradingClient.configuration.getInstrumentCondition(
+      this.accountId as never,
+      targetSym as never
+    );
+    const spec = this.parseInstrumentCondition(
+      cond as unknown as Parameters<ExnessPublicApiAdapter['parseInstrumentCondition']>[0],
+      targetSym
+    );
     this.cachedInstrument = spec;
+    this.lastInstrumentSyncAt = Date.now();
+    this.emit('instrument_updated', spec);
     return spec;
   }
 
@@ -677,6 +896,96 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
       };
     }
 
+    const spec = this.cachedInstrument;
+    if (spec) {
+      if (
+        spec.tradeMode === 'disabled' ||
+        spec.tradeMode === 'trading_disabled' ||
+        spec.tradeMode === 'close_only'
+      ) {
+        return {
+          confirmed: false,
+          executionId: req.executionId,
+          brokerOrderId: '',
+          brokerDealId: '',
+          fillPrice: 0,
+          commission: 0,
+          timestamp: Date.now(),
+          error: `Exness instrument ${spec.symbol} trade_mode=${spec.tradeMode} does not allow new orders`,
+        };
+      }
+      const step = Math.max(0.0001, spec.volumeStep);
+      const stepRatio = req.volume / step;
+      const stepMisaligned = Math.abs(stepRatio - Math.round(stepRatio)) > 1e-4;
+      if (
+        !Number.isFinite(req.volume) ||
+        req.volume < spec.volumeMin - 1e-9 ||
+        req.volume > spec.volumeMax + 1e-9 ||
+        stepMisaligned
+      ) {
+        return {
+          confirmed: false,
+          executionId: req.executionId,
+          brokerOrderId: '',
+          brokerDealId: '',
+          fillPrice: 0,
+          commission: 0,
+          timestamp: Date.now(),
+          error: `Invalid order volume ${req.volume} vs Exness spec (min=${spec.volumeMin}, max=${spec.volumeMax}, step=${spec.volumeStep})`,
+        };
+      }
+      const refPrice = req.direction === 'BUY' ? currentTick.ask : currentTick.bid;
+      const minStopDist = spec.stopsLevelPoints * spec.tickSize;
+      if (req.stopLoss > 0) {
+        const dist = req.direction === 'BUY' ? refPrice - req.stopLoss : req.stopLoss - refPrice;
+        if (dist < minStopDist - 1e-9) {
+          return {
+            confirmed: false,
+            executionId: req.executionId,
+            brokerOrderId: '',
+            brokerDealId: '',
+            fillPrice: 0,
+            commission: 0,
+            timestamp: Date.now(),
+            error: `StopLoss ${req.stopLoss} violates Exness stops_level (${spec.stopsLevelPoints} pts)`,
+          };
+        }
+      }
+      if (req.takeProfit > 0) {
+        const dist = req.direction === 'BUY' ? req.takeProfit - refPrice : refPrice - req.takeProfit;
+        if (dist < minStopDist - 1e-9) {
+          return {
+            confirmed: false,
+            executionId: req.executionId,
+            brokerOrderId: '',
+            brokerDealId: '',
+            fillPrice: 0,
+            commission: 0,
+            timestamp: Date.now(),
+            error: `TakeProfit ${req.takeProfit} violates Exness stops_level (${spec.stopsLevelPoints} pts)`,
+          };
+        }
+      }
+      if (this.cachedAccount) {
+        const leverage = Math.max(1, this.cachedAccount.leverage || 2000);
+        const marginFactor = spec.marginPercent && spec.marginPercent > 0 ? spec.marginPercent / 100 : 1;
+        const estReqMargin =
+          ((req.volume * spec.contractSize * refPrice) / leverage) * marginFactor;
+        if (this.cachedAccount.freeMargin + 1e-6 < estReqMargin) {
+          return {
+            confirmed: false,
+            executionId: req.executionId,
+            brokerOrderId: '',
+            brokerDealId: '',
+            fillPrice: 0,
+            commission: 0,
+            timestamp: Date.now(),
+            error: `Insufficient Exness free margin ($${this.cachedAccount.freeMargin.toFixed(2)} < required $${estReqMargin.toFixed(2)})`,
+          };
+        }
+      }
+    }
+
     const preOrderIds = new Set(this.cachedPositions.map((p) => p.brokerOrderId));
 
     const symbolToTrade =
@@ -693,7 +1002,7 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
     } = {
       instrument: symbolToTrade as never,
       side: req.direction === 'BUY' ? 'buy' : 'sell',
-      volume: req.volume.toFixed(2),
+      volume: this.formatVolume(req.volume),
       comment: req.executionId.slice(0, 31),
     };
     if (this.executionMode === 'instant') {
@@ -719,6 +1028,7 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
         req.executionId as never
       );
     } catch (err) {
+      this.classifyAndRecordError(err, 'executeMarketOrder');
       const msg =
         err instanceof ExnessApiError
           ? `Exness ${err.httpStatus} (${err.code ?? 'API_ERROR'}): ${err.message}`
@@ -843,7 +1153,7 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
     }
 
     const closeParams: { volume: string; price?: string } = {
-      volume: pos.volume.toFixed(2),
+      volume: this.formatVolume(pos.volume),
     };
     if (this.executionMode === 'instant') {
       closeParams.price = this.normalizePrice(
@@ -860,6 +1170,7 @@ export class ExnessPublicApiAdapter extends EventEmitter implements IBrokerAdapt
         `CLOSE-${pos.executionId}-${Date.now()}` as never
       );
     } catch (err) {
+      this.classifyAndRecordError(err, 'closePosition');
       const msg =
         err instanceof ExnessApiError
           ? `Exness ${err.httpStatus} (${err.code ?? 'API_ERROR'}): ${err.message}`

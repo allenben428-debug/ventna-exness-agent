@@ -11,7 +11,7 @@ import {
   verifyBearerToken,
   verifyOperatorPasscode,
 } from './server/auth.ts';
-import { getOpenPositions } from './server/db.ts';
+import { getNotificationsSince, getOpenPositions } from './server/db.ts';
 import { AutonomousTradingEngine } from './server/tradingEngine.ts';
 import { runVerificationSuite } from './server/verificationSuite.ts';
 import type { RiskConfig, TradingMode } from './server/types.ts';
@@ -102,12 +102,47 @@ app.get('/api/snapshot', (req, res) => {
         M5: snap.candles.M5.slice(-40),
         M10: snap.candles.M10.slice(-30),
         M15: snap.candles.M15.slice(-30),
+        H1: snap.candles.H1.slice(-30),
+        H4: snap.candles.H4.slice(-24),
       },
       auditLogs: snap.auditLogs.slice(0, 20),
+      notifications: snap.notifications?.slice(0, 20),
     });
     return;
   }
   res.json(snap);
+});
+
+app.get('/api/recovery/status', (_req, res) => {
+  res.json({ ok: true, recovery: engine.getRecoveryStatus() });
+});
+
+app.get('/api/loss-intelligence', (_req, res) => {
+  res.json({ ok: true, lossIntelligence: engine.getLossIntelligence() });
+});
+
+app.get('/api/notifications', (req, res) => {
+  const since = Number(req.query.since || 0);
+  const limitRaw = Number(req.query.limit || 50);
+  const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.round(limitRaw))) : 50;
+  const safeSince = Number.isFinite(since) && since > 0 ? since : 0;
+  res.json({
+    ok: true,
+    serverTime: Date.now(),
+    notifications: getNotificationsSince(safeSince, limit),
+    stats: engine.getOfflineStats(),
+  });
+});
+
+app.post('/api/notifications/ack', (req, res) => {
+  const seenAt = Number(req.body?.seenAt || Date.now());
+  engine.acknowledgeNotifications(Number.isFinite(seenAt) ? seenAt : Date.now());
+  res.json({ ok: true, serverTime: Date.now() });
+});
+
+app.post('/api/recovery/recover', requireOperatorAuth, async (_req, res) => {
+  const ok = await engine.getRecoveryController().resetRetriesAndRecoverNow('Operator requested immediate recovery sync');
+  res.json({ ok, recovery: engine.getRecoveryStatus() });
 });
 
 // Protected Operator Control Routes
@@ -156,13 +191,8 @@ app.post('/api/settings', requireOperatorAuth, (req, res) => {
   };
 
   const patch: Partial<RiskConfig> = {};
-  if (
-    body.tradingFrequency === 'AGGRESSIVE' ||
-    body.tradingFrequency === 'ACTIVE' ||
-    body.tradingFrequency === 'SELECTIVE'
-  ) {
-    patch.tradingFrequency = body.tradingFrequency;
-  }
+  // Permanent 24/7 AGGRESSIVE trading mode enforced (cannot be deactivated)
+  patch.tradingFrequency = 'AGGRESSIVE';
   if (typeof body.dynamicLotSizing === 'boolean') {
     patch.dynamicLotSizing = body.dynamicLotSizing;
   }
@@ -327,6 +357,15 @@ app.post('/api/diagnostics/exness', requireOperatorAuth, async (_req, res) => {
   res.json({ ok: true, report });
 });
 
+app.post('/api/diagnostics/exness-execution', requireOperatorAuth, async (_req, res) => {
+  try {
+    const result = await engine.runLiveDemoBrokerExecutionTest();
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 app.post('/api/tests/run', requireOperatorAuth, async (_req, res) => {
   const results = await runVerificationSuite(engine);
   res.json({ ok: true, results });
@@ -336,16 +375,34 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws/stream' });
 const wsAlive = new WeakMap<WebSocket, boolean>();
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   wsAlive.set(ws, true);
+  let sinceMs = 0;
+  try {
+    const parsedUrl = new URL(req.url || '/ws/stream', 'http://127.0.0.1');
+    const rawSince = Number(parsedUrl.searchParams.get('since') || 0);
+    if (Number.isFinite(rawSince) && rawSince > 0) {
+      sinceMs = rawSince;
+    }
+  } catch {
+    sinceMs = 0;
+  }
+
+  const reconnectSync = engine.getReconnectSyncPayload(sinceMs);
+  engine.onClientConnected(wss.clients.size);
+
   ws.on('pong', () => {
     wsAlive.set(ws, true);
+  });
+  ws.on('close', () => {
+    engine.onClientDisconnected(wss.clients.size);
   });
   ws.on('error', () => {
     // ignore transient poor-network socket resets
   });
   try {
     ws.send(JSON.stringify({ type: 'snapshot', data: engine.getSnapshot() }));
+    ws.send(JSON.stringify({ type: 'reconnect_sync', data: reconnectSync }));
   } catch {
     // ignore closed-before-send
   }
@@ -369,6 +426,15 @@ engine.on('snapshot', (snapshot) => {
   const payload = JSON.stringify({ type: 'snapshot', data: snapshot });
   for (const client of wss.clients) {
     // Backpressure guard: skip intermediate frame if poor-internet client buffer > 128KB
+    if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 128 * 1024) {
+      client.send(payload);
+    }
+  }
+});
+
+engine.on('notification', (entry) => {
+  const payload = JSON.stringify({ type: 'notification', data: entry });
+  for (const client of wss.clients) {
     if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 128 * 1024) {
       client.send(payload);
     }

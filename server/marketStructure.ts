@@ -547,17 +547,23 @@ export function synthesizeMultiTimeframeIntelligence(
     H4: h4Struct,
   };
 
+  const effectiveBias = (
+    st?: TimeframeStructure | null,
+    ind?: TimeframeIndicators | null
+  ): 'BULLISH' | 'BEARISH' | 'RANGING' =>
+    st && st.bias !== 'RANGING' ? st.bias : (ind?.trend ?? st?.bias ?? 'RANGING');
+
   // M15 Macro Direction
-  const m15Ind = indicatorsByTf.M15;
-  let macroDirection: MultiTimeframeIntelligence['macroDirection'] = 'RANGING';
-  if (m15Struct?.bias === 'BULLISH' || m15Ind?.trend === 'BULLISH') macroDirection = 'BULLISH';
-  else if (m15Struct?.bias === 'BEARISH' || m15Ind?.trend === 'BEARISH') macroDirection = 'BEARISH';
+  const macroDirection: MultiTimeframeIntelligence['macroDirection'] = effectiveBias(
+    m15Struct,
+    indicatorsByTf.M15
+  );
 
   // M10 + M5 Structure & Zone Confirmation
   const dirVal = (b?: 'BULLISH' | 'BEARISH' | 'RANGING' | null) =>
     b === 'BULLISH' ? 1 : b === 'BEARISH' ? -1 : 0;
-  const m10Score = dirVal(m10Struct?.bias ?? indicatorsByTf.M10?.trend);
-  const m5Score = dirVal(m5Struct?.bias ?? indicatorsByTf.M5?.trend);
+  const m10Score = dirVal(effectiveBias(m10Struct, indicatorsByTf.M10));
+  const m5Score = dirVal(effectiveBias(m5Struct, indicatorsByTf.M5));
   let structureConfirmation: MultiTimeframeIntelligence['structureConfirmation'] = 'NEUTRAL';
   if (m10Score + m5Score >= 2 || (m10Score + m5Score === 1 && macroDirection === 'BULLISH')) {
     structureConfirmation = 'BULLISH';
@@ -568,7 +574,7 @@ export function synthesizeMultiTimeframeIntelligence(
   }
 
   // M3 Setup Confirmation (structure + sweep/pattern/zone)
-  const m3Bias = m3Struct?.bias ?? indicatorsByTf.M3?.trend ?? 'RANGING';
+  const m3Bias = effectiveBias(m3Struct, indicatorsByTf.M3);
   let setupConfirmation: MultiTimeframeIntelligence['setupConfirmation'] = 'WAIT';
   if (m3Bias === 'BULLISH' || m3Struct?.lastSweep?.direction === 'BULLISH' || m3Struct?.lastCandlePattern?.direction === 'BULLISH') {
     setupConfirmation = 'BULLISH';
@@ -577,7 +583,7 @@ export function synthesizeMultiTimeframeIntelligence(
   }
 
   // M1 Execution Trigger
-  const m1Bias = m1Struct?.bias ?? indicatorsByTf.M1?.trend ?? 'RANGING';
+  const m1Bias = effectiveBias(m1Struct, indicatorsByTf.M1);
   let executionTrigger: MultiTimeframeIntelligence['executionTrigger'] = 'SCANNING';
   if (
     m1Bias === 'BULLISH' &&
@@ -633,8 +639,10 @@ export function synthesizeMultiTimeframeIntelligence(
     invalidationBufferAtr
   );
 
-  const primaryH1Trend = h1Struct?.bias ?? indicatorsByTf.H1?.trend ?? macroDirection;
-  const macroH4Structure = h4Struct?.bias ?? indicatorsByTf.H4?.trend ?? macroDirection;
+  const h1Eff = effectiveBias(h1Struct, indicatorsByTf.H1);
+  const h4Eff = effectiveBias(h4Struct, indicatorsByTf.H4);
+  const primaryH1Trend = h1Eff !== 'RANGING' ? h1Eff : macroDirection;
+  const macroH4Structure = h4Eff !== 'RANGING' ? h4Eff : macroDirection;
   const entryConfirmationM5M15 = structureConfirmation;
   const pullbackConfirmed = trendAcceptance.trendHoldActive || (m5Struct?.lastCandlePattern?.type.includes('REJECTION') ?? false);
   const breakoutConfirmed = m15Struct?.lastBos?.status === 'CONFIRMED' || m10Struct?.lastBos?.status === 'CONFIRMED';

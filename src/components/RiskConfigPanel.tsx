@@ -100,34 +100,30 @@ export const RiskConfigPanel: React.FC<Props> = ({
           </button>
         </div>
 
-        {/* Adaptive Trading Frequency */}
+        {/* Permanent 24/7 Aggressive Trading Mode */}
         <div className="flex flex-col gap-2">
-          <div className="text-xs text-slate-400">Adaptive Trading Frequency Mode</div>
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-slate-400">Autonomous Execution Frequency Mode</span>
+            <span className="font-mono text-emerald-400">PERMANENTLY ACTIVE 24/7</span>
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {FREQUENCIES.map((f) => {
-              const selected = draft.tradingFrequency === f.id;
+              const isAggressive = f.id === 'AGGRESSIVE';
               return (
-                <button
+                <div
                   key={f.id}
-                  type="button"
-                  disabled={!canControl}
-                  onClick={() =>
-                    setDraft((p) => ({
-                      ...p,
-                      tradingFrequency: f.id,
-                      minSignalConfidence:
-                        f.id === 'AGGRESSIVE' ? 54 : f.id === 'ACTIVE' ? 62 : 72,
-                    }))
-                  }
-                  className={`text-left p-3 rounded-md border transition-colors disabled:opacity-50 ${
-                    selected
+                  className={`text-left p-3 rounded-md border transition-colors ${
+                    isAggressive
                       ? 'bg-amber-500/10 border-amber-500 text-slate-100'
-                      : 'bg-[#090D16] border-slate-800 text-slate-300 hover:border-slate-700'
+                      : 'bg-[#090D16] border-slate-800/70 text-slate-500 opacity-55'
                   }`}
                 >
-                  <div className="text-xs font-semibold">{f.label}</div>
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span>{isAggressive ? 'Aggressive (24/7 Locked)' : f.label}</span>
+                    {isAggressive && <span className="text-[10px] font-mono text-emerald-400">ACTIVE</span>}
+                  </div>
                   <div className="text-[11px] text-slate-400 mt-0.5 font-mono">{f.desc}</div>
-                </button>
+                </div>
               );
             })}
           </div>
@@ -157,37 +153,47 @@ export const RiskConfigPanel: React.FC<Props> = ({
           {numField('Round-Turn Comm/Lot', 'commissionPerLotRoundTurn', '0.5', '$')}
         </div>
 
-        {/* Live Balance-Based Proportional Formula Card */}
+        {/* Live Balance-Based Proportional Formula Card ($1+ Capital Adaptive) */}
         <div className="p-4 rounded-md bg-[#090D16] border border-slate-800 flex flex-col gap-2.5">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
             <span className="font-semibold text-slate-200">
-              Coordinated {draft.simultaneousOrdersCount ?? 5}-Order Balance Formula (No Daily Loss/Profit Caps)
+              Capital-Adaptive {lotSizing?.effectiveOrdersCount ?? draft.simultaneousOrdersCount ?? 5}-Order Formula ($1+ Supported)
             </span>
             <span className="font-mono text-amber-400 font-medium">
-              LOT_PER_POSITION = (ACCOUNT_BALANCE / ${draft.referenceCapitalUsd ?? 10}) * {draft.referenceLotSize ?? 0.01}
+              LOT_PER_POSITION = MAX(VOL_MIN, (CAPITAL / ${draft.referenceCapitalUsd ?? 10}) * {draft.referenceLotSize ?? 0.01})
             </span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono tabular-nums">
             <div>
-              <span className="text-slate-400 block font-sans text-[11px]">Formula Reference</span>
-              <span className="text-slate-200">${draft.referenceCapitalUsd ?? 10} = {draft.referenceLotSize ?? 0.01} lot</span>
+              <span className="text-slate-400 block font-sans text-[11px]">Adapted Orders</span>
+              <span className="text-slate-200">
+                {lotSizing
+                  ? `${lotSizing.effectiveOrdersCount ?? lotSizing.simultaneousOrdersCount} / ${lotSizing.configuredOrdersCount ?? draft.simultaneousOrdersCount}`
+                  : `— / ${draft.simultaneousOrdersCount ?? 5}`}
+              </span>
             </div>
             <div>
               <span className="text-slate-400 block font-sans text-[11px]">Calculated Per Order</span>
               <span className="text-emerald-400 font-semibold">
-                {lotSizing ? `${lotSizing.lotPerOrder.toFixed(2)} lot` : '—'}
+                {lotSizing
+                  ? `${lotSizing.lotPerOrder.toFixed(lotSizing.lotPerOrder > 0 && lotSizing.lotPerOrder < 0.01 ? 3 : 2)} lot`
+                  : '—'}
               </span>
             </div>
             <div>
-              <span className="text-slate-400 block font-sans text-[11px]">Total 5x Basket Volume</span>
+              <span className="text-slate-400 block font-sans text-[11px]">Total Basket Volume</span>
               <span className="text-slate-100 font-semibold">
-                {lotSizing ? `${lotSizing.totalBasketVolume.toFixed(2)} lots` : '—'}
+                {lotSizing
+                  ? `${lotSizing.totalBasketVolume.toFixed(lotSizing.lotPerOrder > 0 && lotSizing.lotPerOrder < 0.01 ? 3 : 2)} lots`
+                  : '—'}
               </span>
             </div>
             <div>
-              <span className="text-slate-400 block font-sans text-[11px]">5-Order Margin Required</span>
+              <span className="text-slate-400 block font-sans text-[11px]">Margin Req / Avail</span>
               <span className="text-amber-300">
-                {lotSizing ? `$${lotSizing.estimatedMarginRequiredUsd.toFixed(2)}` : '—'}
+                {lotSizing
+                  ? `$${lotSizing.estimatedMarginRequiredUsd.toFixed(2)} / $${lotSizing.actualAvailableMarginUsd.toFixed(2)}`
+                  : '—'}
               </span>
             </div>
           </div>

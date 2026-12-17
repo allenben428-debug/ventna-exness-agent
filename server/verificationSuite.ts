@@ -1,13 +1,21 @@
 import crypto from 'node:crypto';
+import { WebSocket } from 'ws';
 import { BasketProfitManager } from './basketManager.ts';
 import { SandboxBrokerAdapter } from './brokers/brokerAdapter.ts';
 import { validateDecisionOutput } from './decisionEngine.ts';
 import {
+  cleanupVerificationNotifications,
+  cleanupVerificationRecoveryRecords,
   clearIdempotencyKey,
   clearStrategyTradingData,
+  getKv,
+  getNotificationsSince,
   getOpenPositions,
+  getRecentRecoveryTransitions,
+  getRecentRecoveryVerifications,
   registerIdempotencyKey,
   saveVerificationResult,
+  setKv,
   upsertPosition,
   appendAuditLog,
 } from './db.ts';
@@ -22,7 +30,14 @@ import {
 } from './marketFeatureEngine.ts';
 import { computeIndicators } from './indicators.ts';
 import { synthesizeMultiTimeframeIntelligence } from './marketStructure.ts';
+import {
+  AutonomousRecoveryController,
+  assessXauusdMarketSession,
+  computeExponentialBackoffWithJitter,
+} from './recoveryController.ts';
 import { evaluateXauusdSignal } from './strategy.ts';
+import { LossIntelligenceEngine } from './lossIntelligenceEngine.ts';
+import { evaluateVolatilityAndNews, setVolatilityCooldownForTest } from './volatilityNewsGuard.ts';
 import type { AutonomousTradingEngine } from './tradingEngine.ts';
 import type {
   AccountSnapshot,
@@ -30,9 +45,12 @@ import type {
   DecisionEngineOutput,
   MarketTick,
   PositionRecord,
+  RecoveryCheckpoint,
+  RecoveryState,
   Timeframe,
   TimeframeIndicators,
   VerificationTestResult,
+  VolatilityStatus,
 } from './types.ts';
 
 export async function runVerificationSuite(
@@ -142,17 +160,24 @@ export async function runVerificationSuite(
       tick,
       { skipDailyDrawdownCheck: true }
     );
+    const safeCap = engine.computeDynamicLotSizing(
+      { ...baseAcct, balance: 500, equity: 500, freeMargin: 500, usedMargin: 0, leverage: 2000 },
+      [],
+      tick,
+      { skipDailyDrawdownCheck: true }
+    );
     const passed =
       lowCap.capitalBasedSize === 0.01 &&
       midCap.capitalBasedSize === 0.05 &&
       highCap.capitalBasedSize === 0.10 &&
       balMidCap.capitalBasedSize === 0.05 &&
-      lowCap.finalLotSize === 0.01;
+      safeCap.capitalBasedSize === 0.50 &&
+      safeCap.finalLotSize > 0;
     record(
       1,
       'Balance-Based Volume Calculation',
       passed ? 'PASSED' : 'FAILED',
-      `Proportional formula (Bal/10)*0.01 verified: $10=${lowCap.capitalBasedSize}L | $50=${midCap.capitalBasedSize}L | $100=${highCap.capitalBasedSize}L | $50 bal/$42 eq=${balMidCap.capitalBasedSize}L`,
+      `Proportional formula (Bal/10)*0.01 verified: $10=${lowCap.capitalBasedSize}L | $50=${midCap.capitalBasedSize}L | $100=${highCap.capitalBasedSize}L | $50 bal/$42 eq=${balMidCap.capitalBasedSize}L | Safe500L=${safeCap.finalLotSize}L`,
       t0
     );
   }
@@ -1271,9 +1296,14 @@ export async function runVerificationSuite(
       },
     });
 
+    const revTick = {
+      ...tick,
+      bid: Number((tick.bid + 1.40).toFixed(3)),
+      ask: Number((tick.ask + 1.40).toFixed(3)),
+    };
     const outcome =
       reversalEval.shouldClose && reversalEval.basket
-        ? await bm.closeBasketAtomically(reversalEval.basket, sandbox, () => tick, reversalEval.reason, () => {})
+        ? await bm.closeBasketAtomically(reversalEval.basket, sandbox, () => revTick, reversalEval.reason, () => {})
         : { success: false, closedCount: 0, remainingCount: open.length, realizedProfit: 0 };
 
     const ok =
@@ -1408,12 +1438,1319 @@ export async function runVerificationSuite(
     );
   }
 
+  // ============================================================================
+  // AUTONOMOUS RECOVERY & RELIABILITY ACCEPTANCE TESTS (TESTS 29 - 38)
+  // ============================================================================
+  const mainRecoveryCtrl = engine.getRecoveryController();
+  mainRecoveryCtrl.setPausedForEvaluation(true);
+  const savedCheckpointSnapshot = getKv<RecoveryCheckpoint | null>('recovery_checkpoint', null);
+  const savedOfflineStatsSnapshot = engine.getOfflineStats();
+
+  interface SimEnv {
+    brokerConnected: boolean;
+    feedConnected: boolean;
+    rateLimited: boolean;
+    cooldownUntil: number;
+    newsRestricted: boolean;
+    newsCooldownSec: number;
+    marketClosed: { closed: boolean; reason: string | null };
+    openCount: number;
+    reconnectCalls: number;
+    refreshCalls: number;
+    syncCalls: number;
+    resumeCalls: number;
+  }
+
+  const createIsolatedRecoveryController = (env: SimEnv): AutonomousRecoveryController => {
+    const ctrl = new AutonomousRecoveryController({
+      getMode: () => 'EXNESS_API',
+      isOperatorEmergencyStopped: () => false,
+      getOpenPositionsCount: () => env.openCount,
+      getActiveBasketId: () => (env.openCount > 0 ? 'BSK-RECOVERY-TEST' : null),
+      isFeedConnected: () => env.feedConnected,
+      getFeedAgeMs: () => (env.feedConnected ? 150 : 45_000),
+      isBrokerConnected: () => env.brokerConnected,
+      isBrokerRateLimited: () => env.rateLimited,
+      getBrokerRateLimitCooldownUntil: () => env.cooldownUntil,
+      getBrokerRestLimitPerMin: () => 120,
+      isBrokerMarketClosed: () => env.marketClosed,
+      getVolatilityStatus: (): VolatilityStatus => ({
+        inAbnormalVolatility: env.newsRestricted,
+        spreadExpansionRatio: env.newsRestricted ? 3.2 : 1.0,
+        atrSurgeRatio: env.newsRestricted ? 2.4 : 1.0,
+        activeNewsEvents: env.newsRestricted
+          ? [
+              {
+                id: 'NFP_TEST',
+                title: 'US Non-Farm Payrolls (NFP)',
+                impact: 'HIGH',
+                time: Date.now(),
+                currency: 'USD',
+                status: 'ACTIVE',
+              },
+            ]
+          : [],
+        reason: env.newsRestricted ? 'US NFP High-Impact News Release Active' : null,
+        cooldownRemainingSec: env.newsRestricted ? env.newsCooldownSec : 0,
+        cooldownUntil: env.newsRestricted ? Date.now() + env.newsCooldownSec * 1000 : undefined,
+      }),
+      reconnectBroker: async () => {
+        env.reconnectCalls += 1;
+        return env.brokerConnected;
+      },
+      refreshMarketData: async () => {
+        env.refreshCalls += 1;
+      },
+      synchronizeBrokerAndPositions: async () => {
+        env.syncCalls += 1;
+        return { ok: env.brokerConnected, openCount: env.openCount };
+      },
+      restoreMonitoringAndResume: async () => {
+        env.resumeCalls += 1;
+      },
+      onStatusChanged: () => {},
+    });
+    ctrl.setDesiredAutonomousRunning(true, 'Verification suite evaluation');
+    return ctrl;
+  };
+
+  try {
+    // TEST 29: Market Closure & Reopening Auto-Recovery
+    {
+      const t0 = Date.now();
+      const saturdayAssessment = assessXauusdMarketSession(Date.UTC(2026, 11, 19, 12, 0, 0));
+      const env: SimEnv = {
+        brokerConnected: true,
+        feedConnected: true,
+        rateLimited: false,
+        cooldownUntil: 0,
+        newsRestricted: false,
+        newsCooldownSec: 0,
+        marketClosed: { closed: true, reason: 'Weekend market closure (Fri 21:55 UTC – Sun 22:05 UTC)' },
+        openCount: 2,
+        reconnectCalls: 0,
+        refreshCalls: 0,
+        syncCalls: 0,
+        resumeCalls: 0,
+      };
+      const ctrl = createIsolatedRecoveryController(env);
+      await ctrl.tick();
+      const closedStatus = ctrl.getStatus();
+      const blockedWhileClosed = !ctrl.shouldAllowNewEntries() && !closedStatus.marketOpen;
+
+      env.marketClosed = { closed: false, reason: null };
+      await ctrl.tick();
+      const reopenedStatus = ctrl.getStatus();
+
+      const ok =
+        !saturdayAssessment.open &&
+        closedStatus.state === 'WAITING_FOR_MARKET_OPEN' &&
+        blockedWhileClosed &&
+        reopenedStatus.state === 'RUNNING' &&
+        reopenedStatus.marketOpen &&
+        ctrl.shouldAllowNewEntries() &&
+        env.refreshCalls >= 1 &&
+        env.syncCalls >= 1 &&
+        env.resumeCalls >= 1 &&
+        reopenedStatus.openPositionsProtectedCount === 2;
+
+      record(
+        29,
+        'Market Closure & Reopening Auto-Recovery',
+        ok ? 'PASSED' : 'FAILED',
+        `Closed=${closedStatus.state} (ProtectedPos=${reopenedStatus.openPositionsProtectedCount}) -> Reopened=${reopenedStatus.state} (Refresh=${env.refreshCalls}, Sync=${env.syncCalls}, Resume=${env.resumeCalls})`,
+        t0
+      );
+    }
+
+    // TEST 30: HTTP 429 API Rate-Limit & Cooldown Auto-Recovery
+    {
+      const t0 = Date.now();
+      const env: SimEnv = {
+        brokerConnected: false,
+        feedConnected: true,
+        rateLimited: true,
+        cooldownUntil: Date.now() + 8_000,
+        newsRestricted: false,
+        newsCooldownSec: 0,
+        marketClosed: { closed: false, reason: null },
+        openCount: 1,
+        reconnectCalls: 0,
+        refreshCalls: 0,
+        syncCalls: 0,
+        resumeCalls: 0,
+      };
+      const ctrl = createIsolatedRecoveryController(env);
+      await ctrl.tick();
+      await ctrl.tick();
+      const limitedStatus = ctrl.getStatus();
+      const zeroSpamDuringCooldown = env.reconnectCalls === 0;
+
+      // Cooldown expires cleanly
+      env.rateLimited = false;
+      env.cooldownUntil = 0;
+      env.brokerConnected = true;
+      await ctrl.tick();
+      const recoveredStatus = ctrl.getStatus();
+
+      const ok =
+        limitedStatus.state === 'WAITING_FOR_API_RECOVERY' &&
+        limitedStatus.rateLimited &&
+        limitedStatus.rateLimitRetryAfterSec > 0 &&
+        zeroSpamDuringCooldown &&
+        recoveredStatus.state === 'RUNNING' &&
+        !recoveredStatus.rateLimited &&
+        ctrl.shouldAllowNewEntries() &&
+        env.syncCalls >= 1 &&
+        env.resumeCalls >= 1;
+
+      record(
+        30,
+        'HTTP 429 Rate-Limit & Cooldown Auto-Recovery',
+        ok ? 'PASSED' : 'FAILED',
+        `429State=${limitedStatus.state} (RetryAfter=${limitedStatus.rateLimitRetryAfterSec}s, SpamCallsDuringWait=0) -> Recovered=${recoveredStatus.state}`,
+        t0
+      );
+    }
+
+    // TEST 31: High-Impact News Restriction Expiration Auto-Resume
+    {
+      const t0 = Date.now();
+      setVolatilityCooldownForTest(Date.now() + 30_000);
+      tick = market.getLatestTick()!;
+      const activeVol = evaluateVolatilityAndNews(
+        tick,
+        market.getCandles('M1'),
+        1.2,
+        engine.getRiskConfig()
+      );
+
+      const env: SimEnv = {
+        brokerConnected: true,
+        feedConnected: true,
+        rateLimited: false,
+        cooldownUntil: 0,
+        newsRestricted: true,
+        newsCooldownSec: 25,
+        marketClosed: { closed: false, reason: null },
+        openCount: 1,
+        reconnectCalls: 0,
+        refreshCalls: 0,
+        syncCalls: 0,
+        resumeCalls: 0,
+      };
+      const ctrl = createIsolatedRecoveryController(env);
+      await ctrl.tick();
+      const newsStatus = ctrl.getStatus();
+      const blockedDuringNews = !ctrl.shouldAllowNewEntries();
+
+      setVolatilityCooldownForTest(0);
+      const clearedVol = evaluateVolatilityAndNews(
+        tick,
+        market.getCandles('M1'),
+        1.2,
+        engine.getRiskConfig()
+      );
+      env.newsRestricted = false;
+      env.newsCooldownSec = 0;
+      await ctrl.tick();
+      const resumedStatus = ctrl.getStatus();
+
+      const ok =
+        activeVol.inAbnormalVolatility &&
+        !clearedVol.inAbnormalVolatility &&
+        newsStatus.state === 'WAITING_FOR_NEWS_EXPIRATION' &&
+        blockedDuringNews &&
+        resumedStatus.state === 'RUNNING' &&
+        !resumedStatus.newsRestricted &&
+        ctrl.shouldAllowNewEntries() &&
+        env.refreshCalls >= 1 &&
+        env.syncCalls >= 1;
+
+      record(
+        31,
+        'High-Impact News Restriction Auto-Resume',
+        ok ? 'PASSED' : 'FAILED',
+        `Restricted=${newsStatus.state} (Blocked=${blockedDuringNews}) -> Cleared=${resumedStatus.state} (Refresh=${env.refreshCalls}, Resume=${env.resumeCalls})`,
+        t0
+      );
+    }
+
+    // TEST 32: Internet / Network Drop & Exponential Backoff Recovery
+    {
+      const t0 = Date.now();
+      const d0 = computeExponentialBackoffWithJitter(0, 2000, 60000);
+      const d1 = computeExponentialBackoffWithJitter(1, 2000, 60000);
+      const d2 = computeExponentialBackoffWithJitter(2, 2000, 60000);
+
+      const env: SimEnv = {
+        brokerConnected: false,
+        feedConnected: false,
+        rateLimited: false,
+        cooldownUntil: 0,
+        newsRestricted: false,
+        newsCooldownSec: 0,
+        marketClosed: { closed: false, reason: null },
+        openCount: 3,
+        reconnectCalls: 0,
+        refreshCalls: 0,
+        syncCalls: 0,
+        resumeCalls: 0,
+      };
+      const ctrl = createIsolatedRecoveryController(env);
+      await ctrl.tick(); // immediate reconnect fail -> ERROR_RECOVERY
+      const errorStatus = ctrl.getStatus();
+
+      env.brokerConnected = true;
+      env.feedConnected = true;
+      await ctrl.tick(); // detects connectivity restored -> SYNCHRONIZING -> RUNNING
+      const onlineStatus = ctrl.getStatus();
+
+      const ok =
+        d0 >= 1500 &&
+        d1 >= 3000 &&
+        d2 >= 6000 &&
+        errorStatus.state === 'ERROR_RECOVERY' &&
+        errorStatus.consecutiveFailures >= 1 &&
+        (errorStatus.nextRetryAt ?? 0) > Date.now() &&
+        onlineStatus.state === 'RUNNING' &&
+        !onlineStatus.connectionLost &&
+        onlineStatus.consecutiveFailures === 0 &&
+        ctrl.shouldAllowNewEntries();
+
+      record(
+        32,
+        'Internet Drop & Exponential Backoff Recovery',
+        ok ? 'PASSED' : 'FAILED',
+        `Backoff=${d0}ms/${d1}ms/${d2}ms | Offline=${errorStatus.state} -> Restored=${onlineStatus.state}`,
+        t0
+      );
+    }
+
+    // TEST 33: Backend Process Crash & Unclean Restart Auto-Recovery
+    {
+      const t0 = Date.now();
+      const crashCheckpoint: RecoveryCheckpoint = {
+        desiredAutonomousRunning: true,
+        lastMode: 'EXNESS_API',
+        recoveryState: 'RUNNING',
+        cleanShutdown: false,
+        lastHealthyAt: Date.now() - 12_000,
+        lastRecoveryAt: null,
+        cooldownUntil: null,
+        nextRetryAt: null,
+        retryCount: 0,
+        consecutiveFailures: 0,
+        totalRecoveries: 2,
+        openPositionsCount: 2,
+        activeBasketId: 'BSK-CRASH-REC',
+        lastError: 'Unclean SIGKILL / deployment restart',
+        updatedAt: Date.now() - 12_000,
+      };
+      setKv('recovery_checkpoint', crashCheckpoint);
+
+      const env: SimEnv = {
+        brokerConnected: true,
+        feedConnected: true,
+        rateLimited: false,
+        cooldownUntil: 0,
+        newsRestricted: false,
+        newsCooldownSec: 0,
+        marketClosed: { closed: false, reason: null },
+        openCount: 2,
+        reconnectCalls: 0,
+        refreshCalls: 0,
+        syncCalls: 0,
+        resumeCalls: 0,
+      };
+      const bootedCtrl = createIsolatedRecoveryController(env);
+      const initialAfterCrash = bootedCtrl.getStatus();
+      await bootedCtrl.tick();
+      const afterRecovery = bootedCtrl.getStatus();
+      bootedCtrl.markCleanShutdown();
+      const persistedClean = getKv<RecoveryCheckpoint | null>('recovery_checkpoint', null);
+
+      const ok =
+        initialAfterCrash.cleanShutdownRecovered &&
+        initialAfterCrash.state === 'RECOVERING' &&
+        afterRecovery.state === 'RUNNING' &&
+        afterRecovery.totalRecoveries >= 3 &&
+        env.syncCalls >= 1 &&
+        env.resumeCalls >= 1 &&
+        persistedClean?.cleanShutdown === true;
+
+      record(
+        33,
+        'Backend Crash & Unclean Restart Auto-Recovery',
+        ok ? 'PASSED' : 'FAILED',
+        `BootState=${initialAfterCrash.state} (UncleanRecovered=${initialAfterCrash.cleanShutdownRecovered}) -> Resumed=${afterRecovery.state} (TotalRecoveries=${afterRecovery.totalRecoveries})`,
+        t0
+      );
+    }
+
+    // TEST 34: Headless Operation Independent of Chrome Browser
+    {
+      const t0 = Date.now();
+      const env: SimEnv = {
+        brokerConnected: true,
+        feedConnected: true,
+        rateLimited: false,
+        cooldownUntil: 0,
+        newsRestricted: false,
+        newsCooldownSec: 0,
+        marketClosed: { closed: false, reason: null },
+        openCount: 0,
+        reconnectCalls: 0,
+        refreshCalls: 0,
+        syncCalls: 0,
+        resumeCalls: 0,
+      };
+      const bgCtrl = createIsolatedRecoveryController(env);
+      bgCtrl.setTestOverrides({ networkDown: { down: true, reason: 'Headless transient drop' } });
+      bgCtrl.start();
+      await new Promise((r) => setTimeout(r, 1150));
+      const droppedState = bgCtrl.getStatus().state;
+      bgCtrl.setTestOverrides({ networkDown: null });
+      await new Promise((r) => setTimeout(r, 1150));
+      const autoRecoveredStatus = bgCtrl.getStatus();
+      bgCtrl.stop();
+
+      const liveBackendWatchdog = mainRecoveryCtrl.getStatus().watchdogHealthy;
+      const ok =
+        liveBackendWatchdog &&
+        (droppedState === 'ERROR_RECOVERY' || droppedState === 'CONNECTION_LOST' || droppedState === 'RECONNECTING') &&
+        autoRecoveredStatus.state === 'RUNNING' &&
+        autoRecoveredStatus.offlineAutonomousReady &&
+        engine.getMarketData().getStatus().connected;
+
+      record(
+        34,
+        'Headless Backend Recovery Independent of Chrome',
+        ok ? 'PASSED' : 'FAILED',
+        `LiveWatchdog=${liveBackendWatchdog} | HeadlessLoop=${droppedState} -> ${autoRecoveredStatus.state} (0 UI/WS interactions)`,
+        t0
+      );
+    }
+
+    // TEST 35: Offline User / Powered-Off Computer State Persistence
+    {
+      const t0 = Date.now();
+      clearStrategyTradingData(testStrategyId);
+      tick = market.getLatestTick()!;
+      upsertPosition(
+        makeIsolatedPosition('TEST35-OFFLINE-1', 'BSK-T35', 'BRK-T35-1', 'BUY', 0.1, tick.ask - 1.5)
+      );
+      const openBefore = getOpenPositions(testStrategyId);
+      const preEval = bm.evaluateBasket(openBefore, tick, engine.getRiskConfig());
+
+      // Simulate user offline / server cold re-read from SQLite WAL
+      const openAfter = getOpenPositions(testStrategyId);
+      const postEval = bm.evaluateBasket(openAfter, tick, engine.getRiskConfig());
+      const checkpoint = getKv<RecoveryCheckpoint | null>('recovery_checkpoint', null);
+
+      const ok =
+        openAfter.length === 1 &&
+        postEval.basket?.basketId === preEval.basket?.basketId &&
+        postEval.basket?.minimumProfitTargetUsd === 5.0 &&
+        postEval.basket?.netProfit === preEval.basket?.netProfit &&
+        Boolean(checkpoint);
+
+      record(
+        35,
+        'Offline User / Computer-Off Persistent State Recovery',
+        ok ? 'PASSED' : 'FAILED',
+        `Persisted Basket=${postEval.basket?.basketId} | Target=$${postEval.basket?.minimumProfitTargetUsd?.toFixed(2)} | Net=$${postEval.basket?.netProfit.toFixed(2)}`,
+        t0
+      );
+    }
+
+    // TEST 36: Existing Open Positions & Basket P/L Protected During Recovery
+    {
+      const t0 = Date.now();
+      clearStrategyTradingData(testStrategyId);
+      sandbox.resetAccount(10000);
+      tick = market.getLatestTick()!;
+      const conf = await sandbox.executeMarketOrder(
+        {
+          executionId: 'TEST36-PROT-1',
+          strategyId: testStrategyId,
+          basketId: 'BSK-T36',
+          symbol: 'XAUUSD',
+          direction: 'BUY',
+          volume: 0.1,
+          stopLoss: 0,
+          takeProfit: 0,
+          maxSlippagePoints: 25,
+          setupType: 'RECOVERY_GUARD',
+          comment: 'TEST36',
+        },
+        tick
+      );
+      upsertPosition(
+        makeIsolatedPosition('TEST36-PROT-1', 'BSK-T36', conf.brokerOrderId, 'BUY', 0.1, conf.fillPrice)
+      );
+
+      // Verify RecoveryController protects open position count & never calls close during closure/429/disconnect
+      const env: SimEnv = {
+        brokerConnected: false,
+        feedConnected: false,
+        rateLimited: true,
+        cooldownUntil: Date.now() + 5000,
+        newsRestricted: false,
+        newsCooldownSec: 0,
+        marketClosed: { closed: true, reason: 'Weekend closure test' },
+        openCount: 1,
+        reconnectCalls: 0,
+        refreshCalls: 0,
+        syncCalls: 0,
+        resumeCalls: 0,
+      };
+      const ctrl = createIsolatedRecoveryController(env);
+      await ctrl.tick(); // Market closed
+      env.marketClosed = { closed: false, reason: null };
+      await ctrl.tick(); // 429 rate limited
+      env.rateLimited = false;
+      env.cooldownUntil = 0;
+      await ctrl.tick(); // Connection lost / Error recovery
+
+      // Check real engine emergency guard does NOT trip during healthy margin even if simulated check runs
+      const emergencyRes = await engine.evaluateEmergencyProtection();
+      const openStillProtected = getOpenPositions(testStrategyId);
+
+      const ok =
+        openStillProtected.length === 1 &&
+        openStillProtected[0].status === 'OPEN' &&
+        !emergencyRes.triggered &&
+        ctrl.getStatus().openPositionsProtectedCount === 1;
+
+      record(
+        36,
+        'Open Positions & Basket P/L Protected Across Faults',
+        ok ? 'PASSED' : 'FAILED',
+        `OpenPositions=${openStillProtected.length} (${openStillProtected[0]?.status}) preserved across MarketClose/429/Disconnect | EmergencyTriggered=${emergencyRes.triggered}`,
+        t0
+      );
+    }
+
+    // TEST 37: Zero Duplicate Orders During Reconnect & Recovery
+    {
+      const t0 = Date.now();
+      const dupKey = 'OPEN:TEST37-RECONNECT-ORD-1';
+      clearIdempotencyKey(dupKey);
+      const first = registerIdempotencyKey(dupKey, 'OPEN_ORDER');
+      const retryAfterReconnect = registerIdempotencyKey(dupKey, 'OPEN_ORDER');
+      const retryAfterRestart = registerIdempotencyKey(dupKey, 'OPEN_ORDER');
+      clearIdempotencyKey(dupKey);
+
+      const ok =
+        first.acquired &&
+        !retryAfterReconnect.acquired &&
+        !retryAfterRestart.acquired;
+
+      record(
+        37,
+        'Zero Duplicate Orders During Reconnect & Recovery',
+        ok ? 'PASSED' : 'FAILED',
+        `InitialAcquire=${first.acquired} | PostReconnectAcquire=${retryAfterReconnect.acquired} | PostRestartAcquire=${retryAfterRestart.acquired}`,
+        t0
+      );
+    }
+
+    // TEST 38: All 13 Recovery States & Multi-Fault End-to-End Resume
+    {
+      const t0 = Date.now();
+      const env: SimEnv = {
+        brokerConnected: true,
+        feedConnected: true,
+        rateLimited: false,
+        cooldownUntil: 0,
+        newsRestricted: false,
+        newsCooldownSec: 0,
+        marketClosed: { closed: false, reason: null },
+        openCount: 1,
+        reconnectCalls: 0,
+        refreshCalls: 0,
+        syncCalls: 0,
+        resumeCalls: 0,
+      };
+      const ctrl = createIsolatedRecoveryController(env);
+
+      // 1. Market Close -> Wait
+      env.marketClosed = { closed: true, reason: 'Multi-fault test weekend close' };
+      await ctrl.tick();
+      // 2. Market opens -> triggers Reconnect -> Sync -> Recover -> Resume -> Running
+      env.marketClosed = { closed: false, reason: null };
+      await ctrl.tick();
+      // 3. HTTP 429 -> Wait
+      env.rateLimited = true;
+      env.cooldownUntil = Date.now() + 5000;
+      await ctrl.tick();
+      // 4. 429 expires -> Recovery
+      env.rateLimited = false;
+      env.cooldownUntil = 0;
+      await ctrl.tick();
+      // 5. News restriction -> Wait
+      env.newsRestricted = true;
+      env.newsCooldownSec = 10;
+      await ctrl.tick();
+      // 6. News expires -> Recovery
+      env.newsRestricted = false;
+      env.newsCooldownSec = 0;
+      await ctrl.tick();
+      // 7. Network Lost -> Reconnecting -> Error Recovery
+      env.brokerConnected = false;
+      env.feedConnected = false;
+      await ctrl.tick();
+      // 8. Network Restored -> Synchronizing -> Recovering -> Resuming -> Running
+      env.brokerConnected = true;
+      env.feedConnected = true;
+      await ctrl.tick();
+
+      const recentTransitions = getRecentRecoveryTransitions(100);
+      const seenStates = new Set<RecoveryState>();
+      for (const tr of recentTransitions) {
+        seenStates.add(tr.fromState);
+        seenStates.add(tr.toState);
+      }
+
+      const required13: RecoveryState[] = [
+        'RUNNING',
+        'MARKET_CLOSED',
+        'WAITING_FOR_MARKET_OPEN',
+        'API_RATE_LIMITED',
+        'WAITING_FOR_API_RECOVERY',
+        'NEWS_RESTRICTED',
+        'WAITING_FOR_NEWS_EXPIRATION',
+        'CONNECTION_LOST',
+        'RECONNECTING',
+        'SYNCHRONIZING',
+        'RECOVERING',
+        'RESUMING',
+        'ERROR_RECOVERY',
+      ];
+      const missing = required13.filter((s) => !seenStates.has(s));
+      const finalStatus = ctrl.getStatus();
+
+      const ok =
+        missing.length === 0 &&
+        finalStatus.state === 'RUNNING' &&
+        ctrl.shouldAllowNewEntries() &&
+        finalStatus.totalRecoveries >= 4;
+
+      record(
+        38,
+        'All 13 Recovery States & Multi-Fault Resume Verification',
+        ok ? 'PASSED' : 'FAILED',
+        `Verified ${13 - missing.length}/13 RecoveryStates | Final=${finalStatus.state} | Recoveries=${finalStatus.totalRecoveries} | Missing=[${missing.join(',')}]`,
+        t0
+      );
+    }
+
+    // TEST 39: 24/7 Headless Offline Execution & Zero-Client Notification Persistence
+    {
+      const t0 = Date.now();
+      const beforeStats = engine.getOfflineStats();
+      const markTs = Date.now() - 1;
+
+      const openNotif = engine.recordNotification({
+        category: 'TRADE_OPENED',
+        severity: 'INFO',
+        title: 'Offline Trade Open Test',
+        message: 'Simulated autonomous 5-leg BUY basket opened while Chrome disconnected',
+        basketId: 'BSK-VER39',
+        forceOffline: true,
+        timestamp: markTs + 10,
+      });
+      const closeNotif = engine.recordNotification({
+        category: 'BASKET_CLOSED',
+        severity: 'SUCCESS',
+        title: 'Offline Basket Closed Test',
+        message: 'Simulated strict $0.50/0.01L target reached while user offline',
+        profitUsd: 3.25,
+        basketId: 'BSK-VER39',
+        forceOffline: true,
+        timestamp: markTs + 20,
+      });
+      const recNotif = engine.recordNotification({
+        category: 'RECOVERY',
+        severity: 'SUCCESS',
+        title: 'Offline Recovery Complete Test',
+        message: 'Simulated backend recovery with 0 UI clients connected',
+        forceOffline: true,
+        timestamp: markTs + 30,
+      });
+
+      const afterStats = engine.getOfflineStats();
+      const persisted = getNotificationsSince(markTs, 20);
+      const hasAllThree =
+        persisted.some((n) => n.id === openNotif.id && n.offlineGenerated) &&
+        persisted.some((n) => n.id === closeNotif.id && n.profitUsd === 3.25) &&
+        persisted.some((n) => n.id === recNotif.id);
+
+      const statsIncremented =
+        afterStats.tradesExecutedOffline >= beforeStats.tradesExecutedOffline + 1 &&
+        afterStats.basketsClosedOffline >= beforeStats.basketsClosedOffline + 1 &&
+        afterStats.recoveriesOffline >= beforeStats.recoveriesOffline + 1 &&
+        afterStats.offlineNetProfitUsd >= Number((beforeStats.offlineNetProfitUsd + 3.25).toFixed(2)) - 0.01;
+
+      const ok = hasAllThree && statsIncremented && mainRecoveryCtrl.getStatus().watchdogHealthy;
+      record(
+        39,
+        '24/7 Offline Execution & Zero-Client Notification Persistence',
+        ok ? 'PASSED' : 'FAILED',
+        `PersistedOfflineEvents=${persisted.length} | OfflineTrades=${afterStats.tradesExecutedOffline} | OfflineClosed=${afterStats.basketsClosedOffline} | OfflineNet=$${afterStats.offlineNetProfitUsd.toFixed(2)}`,
+        t0
+      );
+    }
+
+    // TEST 40: Reconnect Live Status & Missed Notifications Catch-Up Delivery
+    {
+      const t0 = Date.now();
+      const reconnectAnchor = Date.now() - 2;
+      const missedNote = engine.recordNotification({
+        category: 'BASKET_CLOSED',
+        severity: 'SUCCESS',
+        title: 'Missed Offline Profit Replay Check',
+        message: 'Offline event queued before dashboard Chrome reconnect',
+        profitUsd: 1.75,
+        basketId: 'BSK-VER40',
+        forceOffline: true,
+        timestamp: reconnectAnchor + 10,
+      });
+
+      const directPayload = engine.getReconnectSyncPayload(reconnectAnchor);
+      const directOk =
+        directPayload.missedNotifications.some((n) => n.id === missedNote.id) &&
+        directPayload.liveStatus.mode === engine.getMode() &&
+        typeof directPayload.liveStatus.equity === 'number';
+
+      let wsSnapshotSeen = false;
+      let wsReconnectSyncSeen = false;
+      let wsMissedFound = false;
+
+      const port = Number(process.env.PORT || 3000);
+      await new Promise<void>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/stream?since=${reconnectAnchor}`);
+        const timer = setTimeout(() => {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          resolve();
+        }, 2500);
+
+        ws.on('message', (raw) => {
+          try {
+            const parsed = JSON.parse(String(raw)) as {
+              type: string;
+              data?: { missedNotifications?: Array<{ id?: number }> };
+            };
+            if (parsed.type === 'snapshot') wsSnapshotSeen = true;
+            if (parsed.type === 'reconnect_sync') {
+              wsReconnectSyncSeen = true;
+              wsMissedFound = Boolean(
+                parsed.data?.missedNotifications?.some((n) => n.id === missedNote.id)
+              );
+            }
+            if (wsSnapshotSeen && wsReconnectSyncSeen) {
+              clearTimeout(timer);
+              ws.close();
+              resolve();
+            }
+          } catch {
+            // ignore
+          }
+        });
+
+        ws.on('error', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+
+      const ok = directOk && wsSnapshotSeen && wsReconnectSyncSeen && wsMissedFound;
+      record(
+        40,
+        'Reconnect Live Status & Missed Notifications Delivery',
+        ok ? 'PASSED' : 'FAILED',
+        `PayloadSync=${directOk} | WS_Snapshot=${wsSnapshotSeen} | WS_ReconnectSync=${wsReconnectSyncSeen} | DeliveredMissedEvent=${wsMissedFound}`,
+        t0
+      );
+    }
+
+    // ============================================================================
+    // INTELLIGENT LOSS MONITORING & ADAPTIVE RECOVERY TESTS (TESTS 41 - 44)
+    // ============================================================================
+    const lossEngine = new LossIntelligenceEngine();
+
+    // TEST 41: Real-Time Loss Monitoring & Pullback vs Confirmed Reversal Classification
+    {
+      const t0 = Date.now();
+      tick = market.getLatestTick()!;
+      const baseIndicators: Record<Timeframe, TimeframeIndicators | null> = {
+        M1: engine.getSnapshot().indicators.M1,
+        M3: engine.getSnapshot().indicators.M3,
+        M5: engine.getSnapshot().indicators.M5,
+        M10: engine.getSnapshot().indicators.M10,
+        M15: engine.getSnapshot().indicators.M15,
+        H1: engine.getSnapshot().indicators.H1,
+        H4: engine.getSnapshot().indicators.H4,
+      };
+      const atr = Math.max(1.0, baseIndicators.M1?.atr14 ?? 1.5);
+
+      const pullbackPos: PositionRecord = {
+        ...makeIsolatedPosition('VER41-PB-1', 'BSK-VER41', 'BRK-VER41-1', 'BUY', 0.05, Number((tick.bid + atr * 0.85).toFixed(3))),
+        currentPrice: tick.bid,
+        floatingProfit: -4.25,
+        netProfit: -4.5,
+      };
+
+      const alignedIndicators: Record<Timeframe, TimeframeIndicators | null> = {
+        ...baseIndicators,
+        M1: baseIndicators.M1 ? { ...baseIndicators.M1, atr14: atr, trend: 'BULLISH', volatilityRegime: 'NORMAL', adx14: 24 } : null,
+        M5: baseIndicators.M5 ? { ...baseIndicators.M5, trend: 'BULLISH', adx14: 25 } : null,
+        M15: baseIndicators.M15 ? { ...baseIndicators.M15, trend: 'BULLISH', adx14: 26 } : null,
+        H1: baseIndicators.H1 ? { ...baseIndicators.H1, trend: 'BULLISH', adx14: 28 } : null,
+      };
+
+      const pullbackDecision = lossEngine.evaluate({
+        positions: [pullbackPos],
+        tick,
+        account: { ...baseAcct, balance: 500, equity: 495.5, freeMargin: 490 },
+        indicators: alignedIndicators,
+        marketStructure: {
+          ...(engine.getSnapshot().marketStructure!),
+          overallBias: 'BULLISH',
+          primaryH1Trend: 'BULLISH',
+          pullbackConfirmed: true,
+          trendAcceptance: {
+            ...(engine.getSnapshot().trendAcceptance!),
+            currentState: 'STRONG_BULLISH',
+            primaryM15Trend: 'BULLISH',
+            m10m5Confirmation: 'BULLISH',
+            m3Validation: 'BULLISH',
+            structuralInvalidationLevel: Number((tick.bid - atr * 2.0).toFixed(3)),
+            lastConfirmedChoch: null,
+            consecutiveOpposingBars: 1,
+          },
+        },
+        features: engine.getSnapshot().marketFeatures,
+        volatilityStatus: { inAbnormalVolatility: false, spreadExpansionRatio: 1.0, atrSurgeRatio: 1.0, activeNewsEvents: [], reason: null, cooldownRemainingSec: 0 },
+        riskConfig: { ...engine.getRiskConfig(), tradingFrequency: 'SELECTIVE', trendCaptureMode: true },
+        recentSlippagePoints: [2, 3],
+        marketHealthyForExit: true,
+      });
+
+      // Now simulate confirmed multi-timeframe reversal + breached structural invalidation + deeper DD
+      const reversalPos: PositionRecord = {
+        ...makeIsolatedPosition('VER41-REV-1', 'BSK-VER41', 'BRK-VER41-2', 'BUY', 0.10, Number((tick.bid + atr * 2.2).toFixed(3))),
+        currentPrice: tick.bid,
+        floatingProfit: -22.0,
+        netProfit: -22.9,
+      };
+      const opposingIndicators: Record<Timeframe, TimeframeIndicators | null> = {
+        ...baseIndicators,
+        M1: baseIndicators.M1 ? { ...baseIndicators.M1, atr14: atr, trend: 'BEARISH', volatilityRegime: 'NORMAL', adx14: 26 } : null,
+        M5: baseIndicators.M5 ? { ...baseIndicators.M5, trend: 'BEARISH', adx14: 25 } : null,
+        M15: baseIndicators.M15 ? { ...baseIndicators.M15, trend: 'BEARISH', adx14: 27 } : null,
+        H1: baseIndicators.H1 ? { ...baseIndicators.H1, trend: 'BEARISH', adx14: 24 } : null,
+      };
+
+      const reversalDecision = lossEngine.evaluate({
+        positions: [reversalPos],
+        tick,
+        account: { ...baseAcct, balance: 500, equity: 477.1, freeMargin: 465 },
+        indicators: opposingIndicators,
+        marketStructure: {
+          ...(engine.getSnapshot().marketStructure!),
+          overallBias: 'BEARISH',
+          primaryH1Trend: 'BEARISH',
+          pullbackConfirmed: false,
+          trendAcceptance: {
+            ...(engine.getSnapshot().trendAcceptance!),
+            currentState: 'STRONG_BEARISH',
+            primaryM15Trend: 'BEARISH',
+            m10m5Confirmation: 'BEARISH',
+            m3Validation: 'BEARISH',
+            structuralInvalidationLevel: Number((tick.bid + atr * 0.6).toFixed(3)),
+            lastConfirmedChoch: 'CHoCH Bearish Break',
+            consecutiveOpposingBars: 3,
+          },
+        },
+        features: engine.getSnapshot().marketFeatures,
+        volatilityStatus: { inAbnormalVolatility: false, spreadExpansionRatio: 1.0, atrSurgeRatio: 1.0, activeNewsEvents: [], reason: null, cooldownRemainingSec: 0 },
+        riskConfig: { ...engine.getRiskConfig(), tradingFrequency: 'AGGRESSIVE', trendCaptureMode: false },
+        recentSlippagePoints: [2, 3],
+        marketHealthyForExit: true,
+      });
+
+      const ok =
+        pullbackDecision.state.marketClassification === 'TEMPORARY_PULLBACK' &&
+        pullbackDecision.action === 'HOLD_PULLBACK' &&
+        reversalDecision.state.marketClassification === 'CONFIRMED_REVERSAL' &&
+        reversalDecision.action === 'DEFENSIVE_FULL_EXIT' &&
+        pullbackDecision.state.nonMartingaleEnforced;
+
+      record(
+        41,
+        'Pullback vs Confirmed Reversal Loss Classification',
+        ok ? 'PASSED' : 'FAILED',
+        `Pullback=${pullbackDecision.state.marketClassification}->${pullbackDecision.action} (PB=${pullbackDecision.state.pullbackConfidence}%) | Reversal=${reversalDecision.state.marketClassification}->${reversalDecision.action} (REV=${reversalDecision.state.reversalConfidence}%)`,
+        t0
+      );
+    }
+
+    // TEST 42: Non-Martingale Partial Risk Reduction & Mode Adaptation
+    {
+      const t0 = Date.now();
+      tick = market.getLatestTick()!;
+      const snap = engine.getSnapshot();
+      const atr = Math.max(1.0, snap.indicators.M1?.atr14 ?? 1.4);
+
+      const legHealthy: PositionRecord = {
+        ...makeIsolatedPosition('VER42-LEG-1', 'BSK-VER42', 'BRK-VER42-1', 'BUY', 0.02, Number((tick.bid + 0.3).toFixed(3))),
+        currentPrice: tick.bid,
+        floatingProfit: -0.6,
+        netProfit: -0.78,
+      };
+      const legWorst: PositionRecord = {
+        ...makeIsolatedPosition('VER42-LEG-2', 'BSK-VER42', 'BRK-VER42-2', 'BUY', 0.05, Number((tick.bid + atr * 2.1).toFixed(3))),
+        currentPrice: tick.bid,
+        floatingProfit: -8.5,
+        netProfit: -8.95,
+      };
+
+      const aggModeProfile = lossEngine.resolveTradingModeProfile({ ...engine.getRiskConfig(), tradingFrequency: 'AGGRESSIVE', trendCaptureMode: false }, 'NORMAL');
+      const selModeProfile = lossEngine.resolveTradingModeProfile({ ...engine.getRiskConfig(), tradingFrequency: 'SELECTIVE', trendCaptureMode: true }, 'NORMAL');
+
+      const decision = lossEngine.evaluate({
+        positions: [legHealthy, legWorst],
+        tick,
+        account: { ...baseAcct, balance: 500, equity: 490.27, freeMargin: 470 },
+        indicators: {
+          ...snap.indicators,
+          M1: snap.indicators.M1 ? { ...snap.indicators.M1, atr14: atr, trend: 'BEARISH', volatilityRegime: 'NORMAL' } : null,
+          M5: snap.indicators.M5 ? { ...snap.indicators.M5, trend: 'BEARISH' } : null,
+          M15: snap.indicators.M15 ? { ...snap.indicators.M15, trend: 'BULLISH' } : null,
+        },
+        marketStructure: snap.marketStructure,
+        features: snap.marketFeatures,
+        volatilityStatus: { inAbnormalVolatility: false, spreadExpansionRatio: 1.0, atrSurgeRatio: 1.0, activeNewsEvents: [], reason: null, cooldownRemainingSec: 0 },
+        riskConfig: { ...engine.getRiskConfig(), tradingFrequency: 'AGGRESSIVE', trendCaptureMode: false },
+        recentSlippagePoints: [2],
+        marketHealthyForExit: true,
+      });
+
+      const ok =
+        decision.action === 'PARTIAL_RISK_REDUCTION' &&
+        decision.targetExecutionId === 'VER42-LEG-2' &&
+        aggModeProfile.partialTrimDrawdownPct > selModeProfile.partialTrimDrawdownPct &&
+        aggModeProfile.pullbackAtrTolerance >= 1.3 &&
+        decision.state.nonMartingaleEnforced;
+
+      record(
+        42,
+        'Non-Martingale Partial Risk Reduction & Mode Adaptation',
+        ok ? 'PASSED' : 'FAILED',
+        `Action=${decision.action} targeting worst leg=${decision.targetExecutionId} | ModeProfiles AGGRESSIVE(tol=${aggModeProfile.pullbackAtrTolerance},trim=${aggModeProfile.partialTrimDrawdownPct}%) vs TREND(tol=${selModeProfile.pullbackAtrTolerance},trim=${selModeProfile.partialTrimDrawdownPct}%)`,
+        t0
+      );
+    }
+
+    // TEST 43: Adaptive Learning & Pre-Entry Loss Prevention Gate
+    {
+      const t0 = Date.now();
+      tick = market.getLatestTick()!;
+      const losingHistory: PositionRecord[] = Array.from({ length: 5 }, (_, idx) => ({
+        ...makeIsolatedPosition(`VER43-HIST-${idx}`, `BSK-VER43-${idx}`, `BRK-H-${idx}`, 'BUY', 0.05, 3700),
+        status: 'CLOSED',
+        setupType: 'BREAKOUT_CONFIRMATION',
+        closedAt: Date.now() - idx * 60_000,
+        realizedProfit: -2.5,
+      }));
+
+      const learned = lossEngine.refreshAdaptiveLearning(true, losingHistory);
+
+      // Evaluate pre-entry prevention with extreme spread expansion
+      const highSpreadTick: MarketTick = {
+        ...tick,
+        ask: Number((tick.bid + 1.2).toFixed(3)),
+        spread: 1.2,
+        spreadPoints: 1200,
+      };
+      const prevCheck = lossEngine.evaluatePreEntryLossPrevention({
+        setupType: 'BREAKOUT_CONFIRMATION',
+        tick: highSpreadTick,
+        indicators: engine.getSnapshot().indicators,
+        features: engine.getSnapshot().marketFeatures,
+        volatilityStatus: {
+          inAbnormalVolatility: true,
+          spreadExpansionRatio: 3.1,
+          atrSurgeRatio: 1.2,
+          activeNewsEvents: [],
+          reason: 'Extreme spread',
+          cooldownRemainingSec: 0,
+        },
+        recentSlippagePoints: [2, 3],
+        riskConfig: engine.getRiskConfig(),
+        accountEquity: 500,
+      });
+
+      const ok =
+        learned.lossStreak === 5 &&
+        learned.lotScaleMultiplier <= 0.65 &&
+        learned.lotScaleMultiplier >= 0.40 &&
+        learned.confidenceAdjustment >= 10 &&
+        learned.blockedSetups.includes('BREAKOUT_CONFIRMATION') &&
+        prevCheck.blocked &&
+        prevCheck.spreadRiskScore >= 75;
+
+      record(
+        43,
+        'Adaptive Learning & Pre-Entry Loss Prevention',
+        ok ? 'PASSED' : 'FAILED',
+        `LossStreak=${learned.lossStreak} -> LotScale=${learned.lotScaleMultiplier}x (<=1.0x), ConfBoost=+${learned.confidenceAdjustment}, BlockedSetups=[${learned.blockedSetups.join(',')}], HighSpreadBlocked=${prevCheck.blocked} (Risk=${prevCheck.spreadRiskScore}/100)`,
+        t0
+      );
+    }
+
+    // TEST 44: Post-Action Recovery Verification Persistence & Snapshot Integrity
+    {
+      const t0 = Date.now();
+      const recId = `VER-44-${Date.now()}`;
+      const mainLossEngine = engine.getLossIntelligenceEngine();
+
+      mainLossEngine.recordRecoveryAction({
+        id: recId,
+        action: 'PARTIAL_RISK_REDUCTION',
+        classification: 'STRUCTURAL_WEAKNESS',
+        reason: 'Verification test partial risk trim of losing leg',
+        triggerNetProfitUsd: -12.5,
+        triggerEquityUsd: 487.5,
+        triggerExposureLots: 0.25,
+      });
+
+      // Simulate subsequent cycle after trimming where drawdown improved & exposure fell to 0.15L
+      mainLossEngine.verifyRecoveryOutcomes(-6.2, 491.0, 0.15, 0);
+      const persisted = getRecentRecoveryVerifications(20);
+      const matched = persisted.find((v) => v.id === recId);
+      const snapLoss = engine.getSnapshot().lossIntelligence;
+
+      const ok =
+        Boolean(matched) &&
+        matched?.outcome === 'IMPROVING' &&
+        matched?.postActionExposureLots === 0.15 &&
+        Boolean(snapLoss?.recentVerifications.some((v) => v.id === recId && v.outcome === 'IMPROVING'));
+
+      record(
+        44,
+        'Post-Action Recovery Outcome Verification',
+        ok ? 'PASSED' : 'FAILED',
+        `Verification[${recId}] Outcome=${matched?.outcome} | TriggerLots=${matched?.triggerExposureLots}L->PostLots=${matched?.postActionExposureLots}L | TriggerNet=-$12.50->PostNet=$${matched?.postActionNetProfitUsd?.toFixed(2)}`,
+        t0
+      );
+    }
+
+    // TEST 45: Dynamic $1+ Capital Adaptation, Margin-Safe Order Count & Broker Spec Enforcement
+    {
+      const t0 = Date.now();
+      tick = market.getLatestTick()!;
+
+      // 1) $1.00 account on active broker spec (standard 0.01L @ 1:2000) -> must wait safely (never submit over-margin order)
+      const oneDollarStd = engine.computeDynamicLotSizing(
+        { ...baseAcct, balance: 1.0, equity: 1.0, freeMargin: 1.0, usedMargin: 0, leverage: 2000 },
+        [],
+        tick,
+        { skipDailyDrawdownCheck: true }
+      );
+      sandbox.resetAccount(1.0);
+      sandbox.setLeverage(2000);
+      const overMarginOrder = await sandbox.executeMarketOrder(
+        {
+          executionId: 'VER45-OVERMARGIN',
+          strategyId: testStrategyId,
+          basketId: 'BSK-VER45',
+          symbol: 'XAUUSD',
+          direction: 'BUY',
+          volume: 0.01,
+          stopLoss: 0,
+          takeProfit: 0,
+          maxSlippagePoints: 25,
+          setupType: 'VERIFICATION',
+          comment: 'VER45-OM',
+        },
+        tick
+      );
+
+      // 2) $1.00 account on high-leverage (1:10000 / Unlimited) where 1 x 0.01L margin <= $0.95 -> legally authorizes 1+ leg(s)
+      const oneDollarHighLev = engine.computeDynamicLotSizing(
+        { ...baseAcct, balance: 1.0, equity: 1.0, freeMargin: 1.0, usedMargin: 0, leverage: 10000 },
+        [],
+        tick,
+        { skipDailyDrawdownCheck: true }
+      );
+      sandbox.setLeverage(10000);
+      const oneDollarExec = await sandbox.executeMarketOrder(
+        {
+          executionId: 'VER45-1USD-LEG',
+          strategyId: testStrategyId,
+          basketId: 'BSK-VER45',
+          symbol: 'XAUUSD',
+          direction: 'BUY',
+          volume: oneDollarHighLev.finalLotSize > 0 ? oneDollarHighLev.finalLotSize : 0.01,
+          stopLoss: 0,
+          takeProfit: 0,
+          maxSlippagePoints: 25,
+          setupType: 'VERIFICATION',
+          comment: 'VER45-1USD',
+        },
+        tick
+      );
+
+      // 2b) $1.00 account on Cent/Micro instrument spec (0.001L min/step @ 1:2000) -> executes micro-lots legally
+      const baseSpec = engine.getSnapshot().instrument;
+      const microSpec = {
+        ...baseSpec,
+        volumeMin: 0.001,
+        volumeStep: 0.001,
+        marginPercent: 100,
+      };
+      const oneDollarMicro = engine.computeDynamicLotSizing(
+        { ...baseAcct, balance: 1.0, equity: 1.0, freeMargin: 1.0, usedMargin: 0, leverage: 2000 },
+        [],
+        tick,
+        { skipDailyDrawdownCheck: true, specOverride: microSpec }
+      );
+      sandbox.resetAccount(1.0);
+      sandbox.setLeverage(2000);
+      sandbox.setInstrumentSpecOverride({ volumeMin: 0.001, volumeStep: 0.001, marginPercent: 100 });
+      const microExec = await sandbox.executeMarketOrder(
+        {
+          executionId: 'VER45-1USD-MICRO',
+          strategyId: testStrategyId,
+          basketId: 'BSK-VER45',
+          symbol: 'XAUUSD',
+          direction: 'BUY',
+          volume: oneDollarMicro.finalLotSize > 0 ? oneDollarMicro.finalLotSize : 0.001,
+          stopLoss: 0,
+          takeProfit: 0,
+          maxSlippagePoints: 25,
+          setupType: 'VERIFICATION',
+          comment: 'VER45-MICRO',
+        },
+        tick
+      );
+      sandbox.resetInstrumentSpecOverride();
+
+      // Verify broker enforces stopsLevel & invalid volume rejection
+      sandbox.resetAccount(1.0);
+      sandbox.setLeverage(10000);
+      const invalidStepReject = await sandbox.executeMarketOrder(
+        {
+          executionId: 'VER45-BADSTEP',
+          strategyId: testStrategyId,
+          basketId: 'BSK-VER45',
+          symbol: 'XAUUSD',
+          direction: 'BUY',
+          volume: 0.005,
+          stopLoss: 0,
+          takeProfit: 0,
+          maxSlippagePoints: 25,
+          setupType: 'VERIFICATION',
+          comment: 'VER45-BS',
+        },
+        tick
+      );
+      const stopViolationReject = await sandbox.executeMarketOrder(
+        {
+          executionId: 'VER45-BADSL',
+          strategyId: testStrategyId,
+          basketId: 'BSK-VER45',
+          symbol: 'XAUUSD',
+          direction: 'BUY',
+          volume: 0.01,
+          stopLoss: Number((tick.ask - 0.005).toFixed(3)),
+          takeProfit: 0,
+          maxSlippagePoints: 25,
+          setupType: 'VERIFICATION',
+          comment: 'VER45-SL',
+        },
+        tick
+      );
+
+      // 3) $5.00 small account on 1:2000 -> adapts simultaneous order count (1..4 legs instead of fixed 5-order rejection)
+      const fiveDollarAdapt = engine.computeDynamicLotSizing(
+        { ...baseAcct, balance: 5.0, equity: 5.0, freeMargin: 5.0, usedMargin: 0, leverage: 2000 },
+        [],
+        tick,
+        { skipDailyDrawdownCheck: true }
+      );
+
+      // 4) Downward equity adaptation ($100 -> $40) reduces lot size without martingale
+      const hundredSizing = engine.computeDynamicLotSizing(
+        { ...baseAcct, balance: 100, equity: 100, freeMargin: 100, usedMargin: 0, leverage: 2000 },
+        [],
+        tick,
+        { skipDailyDrawdownCheck: true }
+      );
+      const fortySizing = engine.computeDynamicLotSizing(
+        { ...baseAcct, balance: 40, equity: 40, freeMargin: 40, usedMargin: 0, leverage: 2000 },
+        [],
+        tick,
+        { skipDailyDrawdownCheck: true }
+      );
+
+      sandbox.resetInstrumentSpecOverride();
+      sandbox.resetAccount(10000);
+
+      const ok =
+        !oneDollarStd.safeToExecuteBatch &&
+        oneDollarStd.finalLotSize === 0 &&
+        !overMarginOrder.confirmed &&
+        oneDollarHighLev.safeToExecuteBatch &&
+        oneDollarHighLev.finalLotSize === 0.01 &&
+        Boolean(oneDollarHighLev.adaptiveMinLotFloorApplied) &&
+        oneDollarExec.confirmed &&
+        oneDollarMicro.safeToExecuteBatch &&
+        oneDollarMicro.finalLotSize === 0.001 &&
+        microExec.confirmed &&
+        !invalidStepReject.confirmed &&
+        !stopViolationReject.confirmed &&
+        fiveDollarAdapt.safeToExecuteBatch &&
+        (fiveDollarAdapt.effectiveOrdersCount ?? 0) >= 1 &&
+        (fiveDollarAdapt.effectiveOrdersCount ?? 5) < 5 &&
+        fortySizing.lotPerOrder < hundredSizing.lotPerOrder;
+
+      record(
+        45,
+        'Dynamic $1+ Capital Adaptation & Broker Spec Enforcement',
+        ok ? 'PASSED' : 'FAILED',
+        `$1@2000x waited (${oneDollarStd.finalLotSize}L, req=$${oneDollarStd.minimumOrderMarginUsd}, broker rejected over-margin) | $1@10000x traded ${oneDollarHighLev.effectiveOrdersCount}x${oneDollarHighLev.finalLotSize}L (confirmed=${oneDollarExec.confirmed}) | $1 Micro traded ${oneDollarMicro.effectiveOrdersCount}x${oneDollarMicro.finalLotSize}L (confirmed=${microExec.confirmed}) | $5@2000x adapted=${fiveDollarAdapt.effectiveOrdersCount}x${fiveDollarAdapt.lotPerOrder}L | Cap drop $100(${hundredSizing.lotPerOrder}L)->$40(${fortySizing.lotPerOrder}L) | BadStep=${!invalidStepReject.confirmed}, StopLvl=${!stopViolationReject.confirmed}`,
+        t0
+      );
+    }
+
+    // TEST 46: Permanent AGGRESSIVE 24/7 Autonomous Mode & Live Broker Spec Verification
+    {
+      const t0 = Date.now();
+      const origConfig = { ...engine.getRiskConfig() };
+      // Attempt to downgrade to SELECTIVE via updateRiskConfig — permanent AGGRESSIVE lock must keep AGGRESSIVE active
+      const afterPatch = engine.updateRiskConfig({
+        tradingFrequency: 'SELECTIVE',
+        minSignalConfidence: 72,
+      });
+      // Restore original config cleanly (non-frequency params)
+      engine.updateRiskConfig(origConfig);
+
+      // Probe active broker account & instrument spec directly
+      const acctSnap = await activeBroker.getAccountInfo();
+      const liveSpec = await activeBroker.getInstrumentSpec('XAUUSD').catch(() => engine.getSnapshot().instrument);
+      const recoverySnapshot = engine.getRecoveryStatus();
+
+      const ok =
+        afterPatch.tradingFrequency === 'AGGRESSIVE' &&
+        afterPatch.minSignalConfidence <= 62 &&
+        engine.getRiskConfig().tradingFrequency === 'AGGRESSIVE' &&
+        acctSnap.connected &&
+        liveSpec.volumeMin > 0 &&
+        liveSpec.volumeStep > 0 &&
+        typeof recoverySnapshot.offlineAutonomousReady === 'boolean';
+
+      record(
+        46,
+        'Permanent 24/7 Aggressive Mode & Broker Spec Sync',
+        ok ? 'PASSED' : 'FAILED',
+        `Locked freq=${afterPatch.tradingFrequency} (scoreFloor=${afterPatch.minSignalConfidence}) despite SELECTIVE patch | Broker=${acctSnap.adapterName} (${liveSpec.symbol} min=${liveSpec.volumeMin}, step=${liveSpec.volumeStep}, max=${liveSpec.volumeMax}, stops=${liveSpec.stopsLevelPoints}pts, eq=$${acctSnap.equity.toFixed(2)}, lev=${acctSnap.leverage}x)`,
+        t0
+      );
+    }
+
+    // TEST 47: Dynamic Profit Lock & Real-Time Breakeven (BE) Protection Engine
+    {
+      const t0 = Date.now();
+      clearStrategyTradingData(testStrategyId);
+      sandbox.resetAccount(10000);
+      tick = market.getLatestTick()!;
+      const bm47 = new BasketProfitManager(testStrategyId);
+
+      const pos = makeIsolatedPosition('TEST47-BE-1', 'BSK-T47', 'BRK-47-1', 'BUY', 0.1, 3700.0);
+      upsertPosition(pos);
+      const open = [pos];
+
+      // 1) Net profit moves to early profit zone -> arms Step 1 PRO Breakeven
+      open[0].floatingProfit = 6.0; // net ~ +$5.10 >= $5.00 strict floor
+      const cfg = {
+        ...engine.getRiskConfig(),
+        closeOnAnyProfit: false,
+        closeAtStrictMinTarget: false,
+        enforceStrictBasketProfitRule: true,
+        strictBasketProfitPer001LotUsd: 0.50,
+        dynamicBasketPlSl: false,
+        basketTakeProfitUsd: 25,
+        basketTrailingActivationUsd: 7,
+        basketTrailingDistanceUsd: 2,
+        enableBasketTrailing: true,
+        enableBasketBreakeven: true,
+        breakevenLockBufferUsd: 0.50,
+      };
+      const beEval = bm47.evaluateBasket(open, tick, cfg);
+
+      // 2) Net profit moves to 92% of TP ($23.00) -> triggers Step 7 HYPER PROFIT HARVEST (86% TP)
+      open[0].floatingProfit = 23.90; // net ~ +$23.00 (progress = 23.0 / 25 = 0.92 >= 0.88)
+      const hyperEval = bm47.evaluateBasket(open, tick, cfg);
+
+      // 3) Price pulls back slightly -> verified monotonic floor cannot decrease
+      open[0].floatingProfit = 21.0; // net ~ +$20.10 <= locked $22.30
+      const pullEval = bm47.evaluateBasket(open, tick, cfg);
+
+      // 4) Verify single entry breakeven price math
+      const costInPrice = Number((((pos.commission + 0.20) / (0.1 * 100)) + 0.030).toFixed(3));
+      const bePrice = Number((pos.entryPrice + costInPrice).toFixed(3));
+      const beFloorCoversCost = bePrice > pos.entryPrice;
+
+      const ok =
+        Boolean(beEval.basket?.breakevenActive) &&
+        (beEval.basket?.breakevenFloorUsd ?? 0) >= 5.0 &&
+        hyperEval.basket?.profitLockStep === 7 &&
+        hyperEval.basket?.profitLockStepLabel?.includes('STEP 7: HYPER PROFIT HARVEST') &&
+        (hyperEval.basket?.breakevenFloorUsd ?? 0) >= 21.50 &&
+        pullEval.shouldClose &&
+        (pullEval.basket?.netProfit ?? 0) > 0 &&
+        beFloorCoversCost;
+
+      record(
+        47,
+        'Dynamic Profit Lock & Real-Time Breakeven Engine',
+        ok ? 'PASSED' : 'FAILED',
+        `BE Armed=${beEval.basket?.breakevenActive} (Floor=+$${beEval.basket?.breakevenFloorUsd?.toFixed(2)}) -> HyperLock=${hyperEval.basket?.profitLockStepLabel} (Floor=+$${hyperEval.basket?.breakevenFloorUsd?.toFixed(2)}) -> Pullback Exit="${pullEval.reason}" (Net=+$${pullEval.basket?.netProfit.toFixed(2)}) | BE CostBuffer=$${costInPrice.toFixed(3)}`,
+        t0
+      );
+    }
+  } finally {
+    setVolatilityCooldownForTest(0);
+    mainRecoveryCtrl.setTestOverrides({
+      marketClosed: null,
+      networkDown: null,
+      rateLimitCooldownUntilMs: 0,
+    });
+    if (savedCheckpointSnapshot) {
+      setKv('recovery_checkpoint', savedCheckpointSnapshot);
+    }
+    engine.restoreOfflineStatsSnapshot(savedOfflineStatsSnapshot);
+    engine.getLossIntelligenceEngine().clearLossCooldownForTest();
+    cleanupVerificationNotifications();
+    cleanupVerificationRecoveryRecords();
+    engine.getLossIntelligenceEngine().syncVerificationsFromDb();
+    mainRecoveryCtrl.setPausedForEvaluation(false);
+  }
+
   clearStrategyTradingData(testStrategyId);
   await engine.reconcileOnStartup();
   if (wasRunning) {
     engine.startAutonomous();
   }
 
-  appendAuditLog('INFO', 'VERIFICATION', `Completed 28-point quantitative, trend-capture & microstructure verification suite`);
+  appendAuditLog('INFO', 'VERIFICATION', `Completed 47-point quantitative, trend-capture, recovery, offline, $1+ capital-adaptive, profit-lock & 24/7 aggressive verification suite`);
   return results;
 }

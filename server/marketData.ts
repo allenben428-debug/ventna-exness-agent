@@ -41,7 +41,7 @@ export class MarketDataEngine extends EventEmitter {
 
   constructor() {
     super();
-    for (const tf of ['M1', 'M3', 'M5', 'M10', 'M15'] as Timeframe[]) {
+    for (const tf of ['M1', 'M3', 'M5', 'M10', 'M15', 'H1', 'H4'] as Timeframe[]) {
       this.candles[tf] = getCandles(tf, 180);
     }
   }
@@ -79,6 +79,29 @@ export class MarketDataEngine extends EventEmitter {
       this.sourceName = sourceLabel || `Exness Public API WebSocket (${this.resolvedSymbol})`;
     } else {
       this.sourceName = 'Kraken WS v2 (PAXG/USD Live Gold)';
+    }
+  }
+
+  isExternalExnessFeedActive(): boolean {
+    return this.externalExnessFeedActive;
+  }
+
+  async forceReconnect(): Promise<void> {
+    if (this.stopped) {
+      this.stopped = false;
+    }
+    await this.bootstrapHistoricalCandles();
+    if (!this.externalExnessFeedActive) {
+      if (this.ws) {
+        try {
+          this.ws.removeAllListeners();
+          this.ws.terminate();
+        } catch {
+          // ignore
+        }
+        this.ws = null;
+      }
+      this.connectWebSocket();
     }
   }
 
@@ -412,8 +435,8 @@ export class MarketDataEngine extends EventEmitter {
 
     this.latestTick = tick;
     this.recentTicks.push(tick);
-    if (this.recentTicks.length > 400) {
-      this.recentTicks.shift();
+    if (this.recentTicks.length > 460) {
+      this.recentTicks = this.recentTicks.slice(-380);
     }
 
     this.updateCandlesFromTick(mid, now);
@@ -421,7 +444,7 @@ export class MarketDataEngine extends EventEmitter {
   }
 
   private updateCandlesFromTick(price: number, nowMs: number): void {
-    (['M1', 'M3', 'M5', 'M10', 'M15'] as Timeframe[]).forEach((tf) => {
+    (['M1', 'M3', 'M5', 'M10', 'M15', 'H1', 'H4'] as Timeframe[]).forEach((tf) => {
       const bucketMs = TIMEFRAME_MS[tf];
       const barTime = Math.floor(nowMs / bucketMs) * bucketMs;
       const arr = this.candles[tf];
@@ -441,8 +464,8 @@ export class MarketDataEngine extends EventEmitter {
           volume: 1,
         };
         arr.push(newBar);
-        if (arr.length > 220) {
-          arr.shift();
+        if (arr.length > 250) {
+          this.candles[tf] = arr.slice(-200);
         }
       } else if (last.time === barTime) {
         last.high = Math.max(last.high, price);

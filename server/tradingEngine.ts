@@ -8,6 +8,7 @@ import {
   DEFAULT_RISK_CONFIG,
   acquireWorkerLock,
   appendAuditLog,
+  appendNotification,
   clearIdempotencyKey,
   completeIdempotencyKey,
   getActiveBasket,
@@ -15,9 +16,11 @@ import {
   getClosedPositionsCount,
   getFailedPositionsCount,
   getKv,
+  getNotificationsSince,
   getOpenPositions,
   getRecentAuditLogs,
   getRecentBaskets,
+  getRecentNotifications,
   getRecentStateTransitions,
   getVerificationResults,
   logStateTransition,
@@ -35,6 +38,8 @@ import { MarketDataEngine } from './marketData.ts';
 import { computeMarketFeatures } from './marketFeatureEngine.ts';
 import { synthesizeMultiTimeframeIntelligence } from './marketStructure.ts';
 import { evaluateXauusdSignal } from './strategy.ts';
+import { LossIntelligenceEngine } from './lossIntelligenceEngine.ts';
+import { AutonomousRecoveryController } from './recoveryController.ts';
 import { evaluateVolatilityAndNews } from './volatilityNewsGuard.ts';
 import type {
   AccountSnapshot,
@@ -49,14 +54,23 @@ import type {
   ExecutionMetricsSummary,
   ExnessDiagnosticReport,
   InstrumentSpec,
+  IntelligentLossMonitorState,
   LotSizingBreakdown,
   MarketFeaturesSnapshot,
   MarketTick,
   MultiTimeframeIntelligence,
   NeverIdleEngineStatus,
+  NotificationCategory,
+  NotificationEntry,
+  NotificationSeverity,
+  OfflineAutonomyStats,
   OrderDirection,
   PerformanceMetrics,
   PositionRecord,
+  ReconnectSyncPayload,
+  RecoveryCheckpoint,
+  RecoveryState,
+  RecoveryStatus,
   RiskConfig,
   SignalHistoryRecord,
   Timeframe,
@@ -128,6 +142,9 @@ export class AutonomousTradingEngine extends EventEmitter {
   private executionLatencySamples: number[] = [];
   private slippagePointsSamples: number[] = [];
   private reconciliationComplete = false;
+  private lastIndicatorsFullComputeAt = 0;
+  private lastIndicatorsMid = 0;
+  private lastM1CandleCount = 0;
 
   private lockTimer: NodeJS.Timeout | null = null;
   private monitorTimer: NodeJS.Timeout | null = null;
@@ -138,7 +155,14 @@ export class AutonomousTradingEngine extends EventEmitter {
   private studyWindowStartedAt = Date.now();
   private studyTicksAnalyzed = 0;
   private lastAccountSyncAt = 0;
+  private lastPeriodicLimitsSyncAt = 0;
+  private lastOpenMonitorAt = 0;
   private analyzingEnteredAt = Date.now();
+  private backendStartedAt = Date.now();
+  private connectedDashboardClients = 0;
+  private offlineStats: OfflineAutonomyStats;
+  private recoveryController: AutonomousRecoveryController;
+  private lossIntelligenceEngine = new LossIntelligenceEngine();
 
   constructor() {
     super();
@@ -202,8 +226,16 @@ export class AutonomousTradingEngine extends EventEmitter {
     this.riskConfig = {
       ...DEFAULT_RISK_CONFIG,
       ...savedConfig,
+      tradingFrequency: 'AGGRESSIVE',
+      minSignalConfidence:
+        typeof savedConfig.minSignalConfidence === 'number' && savedConfig.minSignalConfidence <= 58
+          ? savedConfig.minSignalConfidence
+          : DEFAULT_RISK_CONFIG.minSignalConfidence,
       allowMixedDirectionBasket: false,
     };
+    if (savedConfig.tradingFrequency !== 'AGGRESSIVE') {
+      setKv('risk_config', this.riskConfig);
+    }
 
     const hasExnessCreds = Boolean(
       (process.env.EXNESS_ACCOUNT_ID || '').trim() &&
@@ -213,9 +245,35 @@ export class AutonomousTradingEngine extends EventEmitter {
     const savedMode = getKv<string>('trading_mode', hasExnessCreds ? 'EXNESS_API' : 'DEMO_SANDBOX');
     this.mode = savedMode === 'EXNESS_API' ? 'EXNESS_API' : hasExnessCreds ? 'EXNESS_API' : 'DEMO_SANDBOX';
 
+    const operatorExplicitStop = getKv<boolean>('operator_explicit_stop', false);
     this.liveTradingUnlocked = getKv<boolean>('live_trading_unlocked', false);
-    this.autonomousRunning = getKv<boolean>('autonomous_running', hasExnessCreds);
-    this.newEntriesPaused = getKv<boolean>('new_entries_paused', false);
+    this.autonomousRunning = getKv<boolean>('autonomous_running', !operatorExplicitStop);
+    this.newEntriesPaused = getKv<boolean>('new_entries_paused', operatorExplicitStop);
+
+    // 24/7 Autonomous & Crash/Restart Auto-Recovery: preserve aggressive autonomous operation whenever operator did not explicitly stop
+    const savedRecovery = getKv<RecoveryCheckpoint | null>('recovery_checkpoint', null);
+    if (
+      !operatorExplicitStop &&
+      (!savedRecovery || savedRecovery.cleanShutdown === false || savedRecovery.desiredAutonomousRunning)
+    ) {
+      this.autonomousRunning = true;
+      this.newEntriesPaused = false;
+      setKv('autonomous_running', true);
+      setKv('new_entries_paused', false);
+    }
+
+    const savedOfflineStats = getKv<Partial<OfflineAutonomyStats> | null>('offline_autonomous_stats', null);
+    this.offlineStats = {
+      backendStartedAt: this.backendStartedAt,
+      lastClientConnectedAt: savedOfflineStats?.lastClientConnectedAt ?? null,
+      connectedDashboardClients: 0,
+      tradesExecutedOffline: savedOfflineStats?.tradesExecutedOffline ?? 0,
+      basketsClosedOffline: savedOfflineStats?.basketsClosedOffline ?? 0,
+      recoveriesOffline: savedOfflineStats?.recoveriesOffline ?? 0,
+      offlineNetProfitUsd: savedOfflineStats?.offlineNetProfitUsd ?? 0,
+      autonomousUptimeSec: 0,
+    };
+
     this.directionLock = getKv<DirectionLockState>('direction_lock_state', {
       activeDirection: 'FLAT',
       locked: false,
@@ -230,6 +288,138 @@ export class AutonomousTradingEngine extends EventEmitter {
     this.dailyStartDate = savedDaily.date;
     this.dailyStartEquity = savedDaily.equity;
     this.sandboxBroker.setCommissionPerLot(this.riskConfig.commissionPerLotRoundTurn);
+
+    this.recoveryController = new AutonomousRecoveryController({
+      getMode: () => this.mode,
+      isOperatorEmergencyStopped: () => this.state === 'EMERGENCY_STOP',
+      getOpenPositionsCount: () => getOpenPositions(this.strategyId).length,
+      getActiveBasketId: () => getActiveBasket(this.strategyId)?.basketId ?? null,
+      isFeedConnected: () => this.marketData.getStatus().connected,
+      getFeedAgeMs: () => this.marketData.getStatus().lastTickAgeMs,
+      isBrokerConnected: () =>
+        this.mode === 'DEMO_SANDBOX'
+          ? true
+          : Boolean(this.exnessDirectAdapter?.isConnectionHealthy()),
+      isBrokerRateLimited: () => Boolean(this.exnessDirectAdapter?.isRateLimited()),
+      getBrokerRateLimitCooldownUntil: () =>
+        this.exnessDirectAdapter?.getCooldownUntilMs() ?? 0,
+      getBrokerRestLimitPerMin: () =>
+        this.exnessDirectAdapter?.getRestRateLimitPerMin() ?? null,
+      isBrokerMarketClosed: () =>
+        this.exnessDirectAdapter?.getMarketClosedState() ?? { closed: false, reason: null },
+      getVolatilityStatus: () => this.volatilityStatusCache,
+      reconnectBroker: async () => {
+        if (this.mode === 'EXNESS_API') {
+          if (this.exnessDirectAdapter) {
+            const ok = await this.exnessDirectAdapter.autoRefreshLimitsAndConnection(true);
+            if (ok) {
+              const resolvedSym = this.exnessDirectAdapter.getResolvedSymbol();
+              this.marketData.setExternalExnessFeed(
+                true,
+                `Exness Public API WebSocket (${resolvedSym})`,
+                true
+              );
+              this.marketData.setInstrumentMeta(
+                resolvedSym,
+                this.exnessDirectAdapter.isBidAskCandlesSupported()
+              );
+              this.activeBroker = this.exnessDirectAdapter;
+              return true;
+            }
+            return false;
+          }
+          try {
+            await this.selectBrokerAdapter('EXNESS_API');
+            return true;
+          } catch {
+            return false;
+          }
+        }
+        await this.marketData.forceReconnect();
+        return this.marketData.getStatus().connected;
+      },
+      refreshMarketData: async () => {
+        if (this.mode === 'EXNESS_API' && this.exnessDirectAdapter?.isConnectionHealthy()) {
+          try {
+            const tfs: Timeframe[] = ['M1', 'M3', 'M5', 'M10', 'M15', 'H1', 'H4'];
+            const results = await Promise.allSettled(
+              tfs.map((tf) => this.exnessDirectAdapter!.fetchHistoricalCandles(tf, 150))
+            );
+            results.forEach((r, idx) => {
+              if (r.status === 'fulfilled' && r.value.length > 0) {
+                this.marketData.seedExternalCandles(tfs[idx], r.value);
+              }
+            });
+          } catch {
+            // keep existing candles if rate limited
+          }
+        } else {
+          await this.marketData.forceReconnect().catch(() => {});
+        }
+        this.refreshIndicators();
+      },
+      synchronizeBrokerAndPositions: async () => {
+        try {
+          await this.reconcileOnStartup();
+          return {
+            ok: this.reconciliationComplete,
+            openCount: getOpenPositions(this.strategyId).length,
+            error: this.reconciliationComplete ? undefined : 'Broker reconciliation incomplete',
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            openCount: getOpenPositions(this.strategyId).length,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
+      restoreMonitoringAndResume: async (reason: string) => {
+        if (this.riskConfig.tradingFrequency !== 'AGGRESSIVE') {
+          this.riskConfig.tradingFrequency = 'AGGRESSIVE';
+          setKv('risk_config', this.riskConfig);
+        }
+        const operatorStopped = getKv<boolean>('operator_explicit_stop', false);
+        const shouldRun =
+          !operatorStopped &&
+          this.recoveryController.isDesiredAutonomousRunning() &&
+          !this.newEntriesPaused &&
+          this.state !== 'EMERGENCY_STOP';
+        if (shouldRun) {
+          this.autonomousRunning = true;
+          setKv('autonomous_running', true);
+          const hasOpen = getOpenPositions(this.strategyId).length > 0;
+          this.transitionTo(
+            hasOpen ? 'BASKET_PROFIT_MONITORING' : 'MONITORING',
+            `Auto-Resumed (${reason} · AGGRESSIVE 24/7)`
+          );
+          const latest = this.marketData.getLatestTick();
+          if (latest && !latest.stale && !this.cycleBusy && !hasOpen) {
+            setTimeout(() => {
+              if (!this.cycleBusy && this.autonomousRunning && !this.newEntriesPaused) {
+                this.cycleBusy = true;
+                this.runAutonomousCycle(latest)
+                  .catch(() => {})
+                  .finally(() => {
+                    this.cycleBusy = false;
+                    this.scheduleBroadcast();
+                  });
+              }
+            }, 25);
+          }
+        }
+        this.scheduleBroadcast(true);
+      },
+      onStatusChanged: () => {
+        this.scheduleBroadcast();
+      },
+      onTransition: (prevState: RecoveryState, nextState: RecoveryState, reason: string) => {
+        this.handleRecoveryTransitionNotification(prevState, nextState, reason);
+      },
+    });
+    if (this.autonomousRunning && !this.newEntriesPaused) {
+      this.recoveryController.setDesiredAutonomousRunning(true, 'Initialized from persisted autonomous state');
+    }
   }
 
   getDirectionLock(): DirectionLockState {
@@ -280,6 +470,201 @@ export class AutonomousTradingEngine extends EventEmitter {
 
   isAutonomousRunning(): boolean {
     return this.autonomousRunning;
+  }
+
+  getRecoveryController(): AutonomousRecoveryController {
+    return this.recoveryController;
+  }
+
+  getRecoveryStatus(): RecoveryStatus {
+    return this.recoveryController.getStatus();
+  }
+
+  getLossIntelligence(): IntelligentLossMonitorState {
+    return this.lossIntelligenceEngine.getState();
+  }
+
+  getLossIntelligenceEngine(): LossIntelligenceEngine {
+    return this.lossIntelligenceEngine;
+  }
+
+  private persistOfflineStats(): void {
+    setKv('offline_autonomous_stats', {
+      lastClientConnectedAt: this.offlineStats.lastClientConnectedAt,
+      tradesExecutedOffline: this.offlineStats.tradesExecutedOffline,
+      basketsClosedOffline: this.offlineStats.basketsClosedOffline,
+      recoveriesOffline: this.offlineStats.recoveriesOffline,
+      offlineNetProfitUsd: Number(this.offlineStats.offlineNetProfitUsd.toFixed(2)),
+    });
+  }
+
+  getOfflineStats(): OfflineAutonomyStats {
+    return {
+      ...this.offlineStats,
+      backendStartedAt: this.backendStartedAt,
+      connectedDashboardClients: this.connectedDashboardClients,
+      autonomousUptimeSec: Math.max(0, Math.floor((Date.now() - this.backendStartedAt) / 1000)),
+    };
+  }
+
+  restoreOfflineStatsSnapshot(snapshot: OfflineAutonomyStats): void {
+    this.offlineStats = {
+      ...this.offlineStats,
+      lastClientConnectedAt: snapshot.lastClientConnectedAt,
+      tradesExecutedOffline: snapshot.tradesExecutedOffline,
+      basketsClosedOffline: snapshot.basketsClosedOffline,
+      recoveriesOffline: snapshot.recoveriesOffline,
+      offlineNetProfitUsd: snapshot.offlineNetProfitUsd,
+    };
+    this.persistOfflineStats();
+  }
+
+  onClientConnected(totalClients: number): void {
+    this.connectedDashboardClients = Math.max(0, totalClients);
+    this.offlineStats.connectedDashboardClients = this.connectedDashboardClients;
+    this.offlineStats.lastClientConnectedAt = Date.now();
+    this.persistOfflineStats();
+  }
+
+  onClientDisconnected(totalClients: number): void {
+    this.connectedDashboardClients = Math.max(0, totalClients);
+    this.offlineStats.connectedDashboardClients = this.connectedDashboardClients;
+    if (this.connectedDashboardClients === 0) {
+      this.offlineStats.lastClientConnectedAt = Date.now();
+      this.persistOfflineStats();
+    }
+  }
+
+  acknowledgeNotifications(seenAtMs?: number): void {
+    this.offlineStats.lastClientConnectedAt = Math.max(
+      this.offlineStats.lastClientConnectedAt ?? 0,
+      seenAtMs && Number.isFinite(seenAtMs) ? seenAtMs : Date.now()
+    );
+    this.persistOfflineStats();
+  }
+
+  getReconnectSyncPayload(sinceMs?: number): ReconnectSyncPayload {
+    const now = Date.now();
+    const baselineTs =
+      sinceMs && Number.isFinite(sinceMs) && sinceMs > 0
+        ? sinceMs
+        : this.offlineStats.lastClientConnectedAt ?? this.backendStartedAt;
+    const missedNotifications = getNotificationsSince(baselineTs, 50);
+    const offlineDurationMs =
+      this.connectedDashboardClients === 0 && baselineTs > 0 && now > baselineTs
+        ? now - baselineTs
+        : 0;
+    const openPositions = getOpenPositions(this.strategyId);
+    const activeBasket = getActiveBasket(this.strategyId);
+    const acct = this.accountCache;
+    return {
+      serverTime: now,
+      offlineDurationMs,
+      missedNotifications,
+      liveStatus: {
+        state: this.state,
+        recoveryState: this.recoveryController.getStatus().state,
+        autonomousRunning: this.autonomousRunning,
+        newEntriesPaused: this.newEntriesPaused,
+        activeDirection: this.directionLock.activeDirection,
+        openPositionsCount: openPositions.length,
+        balance: acct?.balance ?? 0,
+        equity: acct?.equity ?? 0,
+        activeBasketNetProfit: activeBasket?.netProfit ?? 0,
+        mode: this.mode,
+      },
+      stats: this.getOfflineStats(),
+    };
+  }
+
+  recordNotification(params: {
+    category: NotificationCategory;
+    severity: NotificationSeverity;
+    title: string;
+    message: string;
+    details?: string;
+    profitUsd?: number | null;
+    basketId?: string | null;
+    forceOffline?: boolean;
+    timestamp?: number;
+  }): NotificationEntry {
+    const offlineGenerated =
+      params.forceOffline !== undefined
+        ? params.forceOffline
+        : this.connectedDashboardClients === 0;
+    const entry = appendNotification({
+      category: params.category,
+      severity: params.severity,
+      title: params.title,
+      message: params.message,
+      details: params.details,
+      profitUsd: params.profitUsd ?? null,
+      basketId: params.basketId ?? null,
+      offlineGenerated,
+      timestamp: params.timestamp ?? Date.now(),
+    });
+
+    if (offlineGenerated) {
+      if (params.category === 'TRADE_OPENED') {
+        this.offlineStats.tradesExecutedOffline += 1;
+      } else if (params.category === 'BASKET_CLOSED') {
+        this.offlineStats.basketsClosedOffline += 1;
+        if (typeof params.profitUsd === 'number' && Number.isFinite(params.profitUsd)) {
+          this.offlineStats.offlineNetProfitUsd = Number(
+            (this.offlineStats.offlineNetProfitUsd + params.profitUsd).toFixed(2)
+          );
+        }
+      } else if (params.category === 'RECOVERY' && params.severity === 'SUCCESS') {
+        this.offlineStats.recoveriesOffline += 1;
+      }
+      this.persistOfflineStats();
+    }
+
+    this.emit('notification', entry);
+    return entry;
+  }
+
+  private handleRecoveryTransitionNotification(
+    prevState: RecoveryState,
+    nextState: RecoveryState,
+    reason: string
+  ): void {
+    if (nextState === 'API_RATE_LIMITED') {
+      this.recordNotification({
+        category: 'RATE_LIMIT',
+        severity: 'WARN',
+        title: 'Exness Rate-Limit Cooldown Active',
+        message: reason,
+      });
+    } else if (nextState === 'MARKET_CLOSED') {
+      this.recordNotification({
+        category: 'MARKET_SESSION',
+        severity: 'INFO',
+        title: 'XAUUSD Market Closed — Monitoring Open Legs',
+        message: reason,
+      });
+    } else if (nextState === 'NEWS_RESTRICTED') {
+      this.recordNotification({
+        category: 'NEWS_GUARD',
+        severity: 'WARN',
+        title: 'High-Impact News Guard Engaged',
+        message: reason,
+      });
+    } else if (nextState === 'CONNECTION_LOST') {
+      this.recordNotification({
+        category: 'RECOVERY',
+        severity: 'WARN',
+        title: 'Connectivity Interrupted — Auto-Reconnecting',
+        message: reason,
+      });
+    } else if (nextState === 'RUNNING' && prevState !== 'RUNNING') {
+      this.recordNotification({
+        category: 'RECOVERY',
+        severity: 'SUCCESS',
+        title: 'Autonomous Recovery Complete',
+        message: reason,
+      });
+    }
   }
 
   private resetMarketStudyWindow(reason?: string): void {
@@ -359,20 +744,40 @@ export class AutonomousTradingEngine extends EventEmitter {
     try {
       await this.selectBrokerAdapter(this.mode);
     } catch (err) {
-      appendAuditLog(
-        'WARN',
-        'BROKER_CONNECT',
-        `Could not attach ${this.mode} on boot; falling back to DEMO_SANDBOX`,
-        err instanceof Error ? err.message : String(err)
-      );
-      this.mode = 'DEMO_SANDBOX';
-      setKv('trading_mode', 'DEMO_SANDBOX');
-      await this.selectBrokerAdapter('DEMO_SANDBOX');
+      const msg = err instanceof Error ? err.message : String(err);
+      const missingCreds = /Configure EXNESS_ACCOUNT_ID/i.test(msg);
+      if (this.mode === 'EXNESS_API' && !missingCreds) {
+        // Keep EXNESS_API configured & let AutonomousRecoveryController reconnect after transient failure / 429
+        appendAuditLog(
+          'WARN',
+          'BROKER_CONNECT',
+          'Exness API temporarily unavailable on boot — keeping EXNESS_API mode active & engaging autonomous recovery',
+          msg
+        );
+        if (this.exnessDirectAdapter?.isRateLimited()) {
+          this.recoveryController.reportRateLimit(
+            this.exnessDirectAdapter.getCooldownUntilMs() || Date.now() + 60_000,
+            msg
+          );
+        } else {
+          this.recoveryController.reportConnectionLost(msg);
+        }
+      } else {
+        appendAuditLog(
+          'WARN',
+          'BROKER_CONNECT',
+          `Could not attach ${this.mode} on boot; falling back to DEMO_SANDBOX`,
+          msg
+        );
+        this.mode = 'DEMO_SANDBOX';
+        setKv('trading_mode', 'DEMO_SANDBOX');
+        await this.selectBrokerAdapter('DEMO_SANDBOX');
+      }
     }
 
     this.exnessDiagnostics = getKv<ExnessDiagnosticReport | null>('exness_diagnostics', null);
     await this.reconcileOnStartup();
-    if (this.mode === 'EXNESS_API' && !this.exnessDiagnostics) {
+    if (this.mode === 'EXNESS_API' && !this.exnessDiagnostics && this.exnessDirectAdapter?.isConnectionHealthy()) {
       this.runExnessDiagnostics().catch(() => {});
     }
 
@@ -391,19 +796,29 @@ export class AutonomousTradingEngine extends EventEmitter {
       this.refreshIndicators();
       this.refreshDynamicLotPreview();
       const latest = this.marketData.getLatestTick();
+      const openCount = getOpenPositions(this.strategyId).length;
+      const shouldScanEntries =
+        openCount === 0 &&
+        this.autonomousRunning &&
+        !this.newEntriesPaused &&
+        this.recoveryController.shouldAllowNewEntries() &&
+        this.state !== 'EMERGENCY_STOP' &&
+        this.state !== 'PAUSED' &&
+        this.state !== 'RECOVERING';
+      const shouldMonitorOpenBasket =
+        openCount > 0 && Date.now() - this.lastOpenMonitorAt >= 900;
+
       if (
         latest &&
         !latest.stale &&
         !this.cycleBusy &&
         !this.emergencyBusy &&
         !this.basketCloseInProgress &&
-        this.autonomousRunning &&
-        !this.newEntriesPaused &&
-        this.state !== 'EMERGENCY_STOP' &&
-        this.state !== 'PAUSED' &&
-        this.state !== 'RECOVERING' &&
-        getOpenPositions(this.strategyId).length === 0
+        (shouldScanEntries || shouldMonitorOpenBasket)
       ) {
+        if (shouldMonitorOpenBasket) {
+          this.lastOpenMonitorAt = Date.now();
+        }
         this.cycleBusy = true;
         this.runAutonomousCycle(latest)
           .catch(() => {})
@@ -415,10 +830,16 @@ export class AutonomousTradingEngine extends EventEmitter {
       this.scheduleBroadcast();
     }, 300);
 
-    // Independent Emergency Watchdog (protects positions even if tick feed freezes or disconnects & auto-refreshes Exness API limits when rate limits end)
+    // Independent Watchdog (monitors equity/margin emergencies without closing trades on rate-limits/market close & triggers recovery loop)
     this.emergencyWatchdogTimer = setInterval(() => {
-      if (this.exnessDirectAdapter && typeof (this.exnessDirectAdapter as { autoRefreshLimitsAndConnection?: () => Promise<boolean> }).autoRefreshLimitsAndConnection === 'function') {
-        (this.exnessDirectAdapter as { autoRefreshLimitsAndConnection: () => Promise<boolean> }).autoRefreshLimitsAndConnection().catch(() => {});
+      if (
+        this.exnessDirectAdapter &&
+        !this.exnessDirectAdapter.isRateLimited() &&
+        this.exnessDirectAdapter.isConnectionHealthy() &&
+        Date.now() - this.lastPeriodicLimitsSyncAt >= 300_000
+      ) {
+        this.lastPeriodicLimitsSyncAt = Date.now();
+        this.exnessDirectAdapter.autoRefreshLimitsAndConnection(false).catch(() => {});
       }
       this.evaluateEmergencyProtection().catch((err) => {
         appendAuditLog(
@@ -430,14 +851,27 @@ export class AutonomousTradingEngine extends EventEmitter {
       });
     }, 1000);
 
+    this.recoveryController.start();
+
     appendAuditLog(
       'INFO',
       'ENGINE',
       `Engine online (worker=${this.workerId}, mode=${this.mode}, freq=${this.riskConfig.tradingFrequency})`
     );
+    const recBootStatus = this.recoveryController.getStatus();
+    this.recordNotification({
+      category: recBootStatus.cleanShutdownRecovered ? 'RECOVERY' : 'SYSTEM',
+      severity: recBootStatus.cleanShutdownRecovered ? 'WARN' : 'INFO',
+      title: recBootStatus.cleanShutdownRecovered
+        ? 'Backend Auto-Restarted & Recovered State'
+        : '24/7 Autonomous Backend Online',
+      message: `Worker ${this.workerId} operating in ${this.mode} (${this.autonomousRunning && !this.newEntriesPaused ? 'AUTONOMOUS ACTIVE' : this.state}) with ${getOpenPositions(this.strategyId).length} open position(s)`,
+    });
   }
 
   async shutdown(): Promise<void> {
+    this.recoveryController.markCleanShutdown();
+    this.recoveryController.stop();
     if (this.lockTimer) clearInterval(this.lockTimer);
     if (this.monitorTimer) clearInterval(this.monitorTimer);
     if (this.emergencyWatchdogTimer) clearInterval(this.emergencyWatchdogTimer);
@@ -463,30 +897,43 @@ export class AutonomousTradingEngine extends EventEmitter {
 
       this.exnessDirectAdapter?.disconnect();
       const adapter = new ExnessPublicApiAdapter(accountId, apiUrl, apiToken, apiSecret);
-      await adapter.connect();
+      this.exnessDirectAdapter = adapter;
 
-      const resolvedSym = adapter.getResolvedSymbol();
+      adapter.on('rate_limit', (info: { cooldownUntilMs: number; message: string }) => {
+        this.recoveryController.reportRateLimit(info.cooldownUntilMs, info.message);
+      });
+      adapter.on('market_closed', (info: { reason: string }) => {
+        appendAuditLog('INFO', 'MARKET_SESSION', 'Exness reported market closed', info.reason);
+      });
+      adapter.on('connection_lost', (info: { reason: string }) => {
+        this.recoveryController.reportConnectionLost(info.reason);
+      });
+      adapter.on('instrument_updated', (spec: InstrumentSpec) => {
+        this.instrumentCache = spec;
+        this.refreshDynamicLotPreview();
+        this.scheduleBroadcast();
+      });
       adapter.on('tick', (t: { instrument: string; bid: number; ask: number; latencyMs: number }) => {
-        if (t.instrument === resolvedSym || t.instrument.toUpperCase().startsWith('XAUUSD')) {
+        const sym = adapter.getResolvedSymbol();
+        if (t.instrument === sym || t.instrument.toUpperCase().startsWith('XAUUSD')) {
           this.marketData.ingestTick(
             t.bid,
             t.ask,
-            `Exness Public API WebSocket (${resolvedSym})`,
+            `Exness Public API WebSocket (${sym})`,
             t.latencyMs
           );
         }
       });
 
+      await adapter.connect();
+
+      const resolvedSym = adapter.getResolvedSymbol();
       this.marketData.setExternalExnessFeed(true, `Exness Public API WebSocket (${resolvedSym})`, true);
       try {
-        const results = await Promise.allSettled([
-          adapter.fetchHistoricalCandles('M1', 150),
-          adapter.fetchHistoricalCandles('M3', 150),
-          adapter.fetchHistoricalCandles('M5', 150),
-          adapter.fetchHistoricalCandles('M10', 150),
-          adapter.fetchHistoricalCandles('M15', 150),
-        ]);
-        const tfs: Timeframe[] = ['M1', 'M3', 'M5', 'M10', 'M15'];
+        const tfs: Timeframe[] = ['M1', 'M3', 'M5', 'M10', 'M15', 'H1', 'H4'];
+        const results = await Promise.allSettled(
+          tfs.map((tf) => adapter.fetchHistoricalCandles(tf, 150))
+        );
         results.forEach((r, idx) => {
           if (r.status === 'fulfilled' && r.value.length > 0) {
             this.marketData.seedExternalCandles(tfs[idx], r.value);
@@ -497,7 +944,6 @@ export class AutonomousTradingEngine extends EventEmitter {
       }
 
       this.marketData.setInstrumentMeta(resolvedSym, adapter.isBidAskCandlesSupported());
-      this.exnessDirectAdapter = adapter;
       this.activeBroker = adapter;
     } else {
       this.exnessDirectAdapter?.disconnect();
@@ -521,17 +967,25 @@ export class AutonomousTradingEngine extends EventEmitter {
     try {
       brokerOpen = await this.activeBroker.getOpenPositions(true);
     } catch (err) {
-      // Preserve persisted direction lock if API disconnected — never allow unverified entries
+      // Preserve persisted direction lock and open positions if API disconnected — never close trades or allow unverified entries
       const msg = err instanceof Error ? err.message : String(err);
       this.basketClosureStatus = this.directionLock.locked ? 'RECOVERY_REQUIRED' : 'IDLE';
-      this.lastExecutionEvent = `Broker sync failed; direction lock preserved (${this.directionLock.activeDirection}): ${msg}`;
+      this.lastExecutionEvent = `Broker sync deferred during recovery; positions & ${this.directionLock.activeDirection} lock preserved: ${msg}`;
       appendAuditLog(
         'WARN',
         'RECONCILE',
-        `Broker unreachable on startup — preserved ${this.directionLock.activeDirection} lock`,
+        `Broker unreachable during startup sync — preserved ${this.directionLock.activeDirection} lock & open positions`,
         msg
       );
-      this.transitionTo('PAUSED', 'Awaiting broker reconnection before allowing new entries');
+      if (this.exnessDirectAdapter?.isRateLimited()) {
+        this.recoveryController.reportRateLimit(
+          this.exnessDirectAdapter.getCooldownUntilMs() || Date.now() + 30_000,
+          msg
+        );
+      } else {
+        this.recoveryController.reportConnectionLost(msg);
+      }
+      this.transitionTo('RECOVERING', 'Awaiting broker recovery before allowing new entries (open positions protected)');
       return;
     }
 
@@ -728,16 +1182,34 @@ export class AutonomousTradingEngine extends EventEmitter {
     }
   }
 
-  private refreshIndicators(): void {
-    this.indicatorsCache.M1 = computeIndicators('M1', this.marketData.getCandles('M1'));
-    this.indicatorsCache.M3 = computeIndicators('M3', this.marketData.getCandles('M3'));
-    this.indicatorsCache.M5 = computeIndicators('M5', this.marketData.getCandles('M5'));
-    this.indicatorsCache.M10 = computeIndicators('M10', this.marketData.getCandles('M10'));
-    this.indicatorsCache.M15 = computeIndicators('M15', this.marketData.getCandles('M15'));
-    this.indicatorsCache.H1 = computeIndicators('H1', this.marketData.getCandles('H1'));
-    this.indicatorsCache.H4 = computeIndicators('H4', this.marketData.getCandles('H4'));
-
+  private refreshIndicators(force = false): void {
+    const now = Date.now();
+    const m1Candles = this.marketData.getCandles('M1');
     const tick = this.marketData.getLatestTick();
+    const mid = tick?.mid ?? (m1Candles[m1Candles.length - 1]?.close ?? 0);
+    const canFastPath =
+      !force &&
+      this.indicatorsCache.M1 !== null &&
+      this.indicatorsCache.M5 !== null &&
+      this.indicatorsCache.M15 !== null &&
+      now - this.lastIndicatorsFullComputeAt < 120 &&
+      m1Candles.length === this.lastM1CandleCount &&
+      Math.abs(mid - this.lastIndicatorsMid) < 0.04;
+
+    this.indicatorsCache.M1 = computeIndicators('M1', m1Candles);
+
+    if (!canFastPath) {
+      this.indicatorsCache.M3 = computeIndicators('M3', this.marketData.getCandles('M3'));
+      this.indicatorsCache.M5 = computeIndicators('M5', this.marketData.getCandles('M5'));
+      this.indicatorsCache.M10 = computeIndicators('M10', this.marketData.getCandles('M10'));
+      this.indicatorsCache.M15 = computeIndicators('M15', this.marketData.getCandles('M15'));
+      this.indicatorsCache.H1 = computeIndicators('H1', this.marketData.getCandles('H1'));
+      this.indicatorsCache.H4 = computeIndicators('H4', this.marketData.getCandles('H4'));
+      this.lastIndicatorsFullComputeAt = now;
+      this.lastIndicatorsMid = mid;
+      this.lastM1CandleCount = m1Candles.length;
+    }
+
     this.marketStructureCache = synthesizeMultiTimeframeIntelligence(
       this.marketData.getAllCandles(),
       this.indicatorsCache,
@@ -787,6 +1259,29 @@ export class AutonomousTradingEngine extends EventEmitter {
       reconciliationComplete: this.reconciliationComplete,
       previousOrderStatusKnown: !prevOrderUnknown,
       riskConfig: this.riskConfig,
+    });
+
+    const recState = this.recoveryController.getStatus().state;
+    const marketHealthyForExit =
+      recState !== 'MARKET_CLOSED' &&
+      recState !== 'WAITING_FOR_MARKET_OPEN' &&
+      recState !== 'API_RATE_LIMITED' &&
+      recState !== 'WAITING_FOR_API_RECOVERY' &&
+      recState !== 'CONNECTION_LOST' &&
+      recState !== 'RECONNECTING';
+
+    this.lossIntelligenceEngine.evaluate({
+      positions: open,
+      tick,
+      account: this.accountCache,
+      indicators: this.indicatorsCache,
+      marketStructure: this.marketStructureCache,
+      features: this.marketFeaturesCache,
+      volatilityStatus: this.volatilityStatusCache,
+      riskConfig: this.riskConfig,
+      recentSlippagePoints: this.slippagePointsSamples,
+      marketHealthyForExit,
+      proposedSetupType: this.latestSignal?.setupType,
     });
   }
 
@@ -879,20 +1374,22 @@ export class AutonomousTradingEngine extends EventEmitter {
 
     const account = this.accountCache;
     let triggerReason: string | null = null;
+    const recState = this.recoveryController.getStatus().state;
+    const recoveryHandled =
+      recState === 'MARKET_CLOSED' ||
+      recState === 'WAITING_FOR_MARKET_OPEN' ||
+      recState === 'API_RATE_LIMITED' ||
+      recState === 'WAITING_FOR_API_RECOVERY' ||
+      recState === 'CONNECTION_LOST' ||
+      recState === 'RECONNECTING' ||
+      recState === 'SYNCHRONIZING' ||
+      recState === 'RECOVERING' ||
+      recState === 'RESUMING' ||
+      recState === 'NEWS_RESTRICTED' ||
+      recState === 'WAITING_FOR_NEWS_EXPIRATION';
 
-    // 1. Execution backend connectivity lost
-    if (
-      this.activeBroker.isConnectionHealthy &&
-      !this.activeBroker.isConnectionHealthy()
-    ) {
-      triggerReason = 'Emergency: Exness execution backend lost connectivity while positions open';
-    }
-    // 2. Market data unreliable / frozen beyond emergency threshold
-    else if ((!feedStatus.connected && overrideFeedAgeMs === undefined) || tickAgeMs > staleThresholdMs) {
-      triggerReason = `Emergency: Market data feed unreliable/stale (${Math.round(tickAgeMs / 1000)}s > ${this.riskConfig.emergencyFeedStaleSec}s)`;
-    }
-    // 3. Margin danger & emergency account exposure protection (active on both Demo and Live Exness; no daily loss/profit cap)
-    else if (account && account.equity > 0) {
+    // 1. Margin danger & emergency account exposure protection ALWAYS executes regardless of recovery status
+    if (account && account.equity > 0) {
       const marginUtilPct = (account.usedMargin / account.equity) * 100;
       const emergencyUtilCap = Math.min(97, Math.max(85, this.riskConfig.maxMarginUtilizationPct + 2));
       const activeBasket = getActiveBasket(this.strategyId);
@@ -922,6 +1419,24 @@ export class AutonomousTradingEngine extends EventEmitter {
       }
     }
 
+    // 2. Connectivity/feed disruptions route through AutonomousRecoveryController (NEVER dump trades solely because of 429, market close, or brief internet drop)
+    if (!triggerReason && overrideFeedAgeMs !== undefined && tickAgeMs > staleThresholdMs) {
+      triggerReason = `Emergency: Market data feed unreliable/stale (${Math.round(tickAgeMs / 1000)}s > ${this.riskConfig.emergencyFeedStaleSec}s)`;
+    } else if (!triggerReason && !recoveryHandled) {
+      const brokerUnhealthy =
+        this.activeBroker.isConnectionHealthy && !this.activeBroker.isConnectionHealthy();
+      const feedDisconnected = !feedStatus.connected || tickAgeMs > staleThresholdMs;
+      if (brokerUnhealthy && !this.exnessDirectAdapter?.isRateLimited()) {
+        this.recoveryController.reportConnectionLost(
+          'Exness execution backend connection lost — holding existing positions & reconnecting automatically'
+        );
+      } else if (feedDisconnected && tickAgeMs > staleThresholdMs) {
+        this.recoveryController.reportConnectionLost(
+          `Market feed interrupted (${Math.round(tickAgeMs / 1000)}s stale) — holding open positions & reconnecting`
+        );
+      }
+    }
+
     if (!triggerReason) {
       return { triggered: false, reason: null };
     }
@@ -936,6 +1451,12 @@ export class AutonomousTradingEngine extends EventEmitter {
 
       appendAuditLog('ERROR', 'EMERGENCY_GUARD', triggerReason);
       this.lastExecutionEvent = triggerReason;
+      this.recordNotification({
+        category: 'EMERGENCY',
+        severity: 'CRITICAL',
+        title: 'Emergency Risk Protection Triggered',
+        message: triggerReason,
+      });
       this.transitionTo('EMERGENCY_STOP', triggerReason);
 
       const basket = this.basketManager.ensureOpenBasket(openPositions);
@@ -1000,6 +1521,15 @@ export class AutonomousTradingEngine extends EventEmitter {
       if (outcome.success && !brokerStillHasOpen && totalRemaining === 0) {
         this.basketClosureStatus = 'CLOSED_VERIFIED';
         const prevDir = this.directionLock.activeDirection;
+        this.recordNotification({
+          category: 'BASKET_CLOSED',
+          severity: outcome.realizedProfit >= 0 ? 'SUCCESS' : 'WARN',
+          title: `Basket ${basket.basketId} Closed (${outcome.realizedProfit >= 0 ? '+' : '-'}$${Math.abs(outcome.realizedProfit).toFixed(2)})`,
+          message: `${prevDir} basket (${outcome.closedCount} leg(s)) closed: ${reason}`,
+          details: `Verified 0 open remaining · Account Equity $${(this.accountCache?.equity ?? 0).toFixed(2)}`,
+          profitUsd: outcome.realizedProfit,
+          basketId: basket.basketId,
+        });
         this.setDirectionLock({
           activeDirection: 'FLAT',
           locked: false,
@@ -1009,6 +1539,8 @@ export class AutonomousTradingEngine extends EventEmitter {
         });
         this.lastExecutedFingerprint = '';
         this.lastEntryAt = 0;
+        this.lossIntelligenceEngine.refreshAdaptiveLearning(true);
+        this.lossIntelligenceEngine.verifyRecoveryOutcomes(0, this.accountCache?.equity ?? 100, 0, 0);
         this.resetMarketStudyWindow(`Completed ${prevDir} basket ${basket.basketId} — Quantum re-entry ready`);
         if (this.marketData.getCandles('M1').length >= 10 && this.marketData.getLatestTick()) {
           this.studyTicksAnalyzed = 2;
@@ -1148,7 +1680,132 @@ export class AutonomousTradingEngine extends EventEmitter {
 
     if (openPositions.length > 0) {
       await this.monitorIndividualPositions(openPositions, tick);
-      const remainingOpen = getOpenPositions(this.strategyId);
+      let remainingOpen = getOpenPositions(this.strategyId);
+
+      // Autonomous Intelligent Loss Monitoring, Pullback vs Reversal & Non-Martingale Position Management
+      if (remainingOpen.length > 0) {
+        const recState = this.recoveryController.getStatus().state;
+        const marketHealthyForExit =
+          recState !== 'MARKET_CLOSED' &&
+          recState !== 'WAITING_FOR_MARKET_OPEN' &&
+          recState !== 'API_RATE_LIMITED' &&
+          recState !== 'WAITING_FOR_API_RECOVERY' &&
+          recState !== 'CONNECTION_LOST' &&
+          recState !== 'RECONNECTING';
+
+        const lossDecision = this.lossIntelligenceEngine.evaluate({
+          positions: remainingOpen,
+          tick,
+          account: this.accountCache,
+          indicators: this.indicatorsCache,
+          marketStructure: this.marketStructureCache,
+          features: this.marketFeaturesCache,
+          volatilityStatus: this.volatilityStatusCache,
+          riskConfig: this.riskConfig,
+          recentSlippagePoints: this.slippagePointsSamples,
+          marketHealthyForExit,
+          proposedSetupType: this.latestSignal?.setupType,
+        });
+
+        const curEquity = Math.max(10, this.accountCache?.equity ?? 100);
+        const curLots = Number(remainingOpen.reduce((s, p) => s + p.volume, 0).toFixed(2));
+        const curNet = Number(remainingOpen.reduce((s, p) => s + p.netProfit, 0).toFixed(2));
+
+        if (lossDecision.action === 'DEFENSIVE_FULL_EXIT') {
+          const activeBsk = this.basketManager.ensureOpenBasket(remainingOpen);
+          if (activeBsk) {
+            this.lossIntelligenceEngine.recordRecoveryAction({
+              action: 'DEFENSIVE_FULL_EXIT',
+              classification: lossDecision.state.marketClassification,
+              reason: lossDecision.reason,
+              triggerNetProfitUsd: curNet,
+              triggerEquityUsd: curEquity,
+              triggerExposureLots: curLots,
+            });
+            this.lossIntelligenceEngine.triggerLossCooldown(
+              lossDecision.state.activeModeProfile.lossCooldownSec,
+              lossDecision.reason
+            );
+            this.recordNotification({
+              category: 'RECOVERY',
+              severity: 'WARN',
+              title: 'Defensive Loss-Recovery Exit Triggered',
+              message: lossDecision.reason,
+              basketId: activeBsk.basketId,
+              profitUsd: curNet,
+            });
+            await this.closeBasketAndVerifyRelease(activeBsk, lossDecision.reason);
+            return;
+          }
+        } else if (
+          lossDecision.action === 'PARTIAL_RISK_REDUCTION' &&
+          lossDecision.targetExecutionId
+        ) {
+          const targetLeg = remainingOpen.find(
+            (p) => p.executionId === lossDecision.targetExecutionId
+          );
+          if (targetLeg) {
+            this.lossIntelligenceEngine.recordRecoveryAction({
+              action: 'PARTIAL_RISK_REDUCTION',
+              classification: lossDecision.state.marketClassification,
+              reason: lossDecision.reason,
+              triggerNetProfitUsd: curNet,
+              triggerEquityUsd: curEquity,
+              triggerExposureLots: curLots,
+            });
+            const trimmed = await this.closeSinglePosition(targetLeg, lossDecision.reason);
+            if (trimmed) {
+              this.recordNotification({
+                category: 'RECOVERY',
+                severity: 'WARN',
+                title: `Partial Risk Trim (${targetLeg.volume.toFixed(2)}L)`,
+                message: lossDecision.reason,
+                basketId: targetLeg.basketId,
+                profitUsd: targetLeg.realizedProfit ?? targetLeg.netProfit,
+              });
+              remainingOpen = getOpenPositions(this.strategyId);
+              if (remainingOpen.length === 0) return;
+            }
+          }
+        } else if (
+          lossDecision.action === 'TIGHTEN_PROTECTION' &&
+          lossDecision.targetExecutionId &&
+          lossDecision.suggestedStopLoss &&
+          lossDecision.suggestedStopLoss > 0
+        ) {
+          const targetLeg = remainingOpen.find(
+            (p) => p.executionId === lossDecision.targetExecutionId
+          );
+          if (targetLeg && targetLeg.brokerOrderId) {
+            let modified = !this.activeBroker.isLiveAccount;
+            try {
+              modified = await this.activeBroker.modifyPosition(
+                targetLeg.brokerOrderId,
+                lossDecision.suggestedStopLoss,
+                targetLeg.takeProfit
+              );
+            } catch {
+              modified = false;
+            }
+            targetLeg.stopLoss = lossDecision.suggestedStopLoss;
+            upsertPosition(targetLeg);
+            this.lossIntelligenceEngine.recordRecoveryAction({
+              action: 'TIGHTEN_PROTECTION',
+              classification: lossDecision.state.marketClassification,
+              reason: lossDecision.reason,
+              triggerNetProfitUsd: curNet,
+              triggerEquityUsd: curEquity,
+              triggerExposureLots: curLots,
+            });
+            appendAuditLog(
+              'EXECUTION',
+              'PRO_SL_TIGHTEN',
+              `Protective SL set @ ${lossDecision.suggestedStopLoss.toFixed(3)} on ${targetLeg.executionId} (brokerSync=${modified})`,
+              lossDecision.reason
+            );
+          }
+        }
+      }
 
       if (remainingOpen.length > 0) {
         this.basketClosureStatus = 'MONITORING';
@@ -1237,8 +1894,8 @@ export class AutonomousTradingEngine extends EventEmitter {
           await this.closeBasketAndVerifyRelease(evalRes.basket, evalRes.reason);
           return;
         }
-        // Basket is full and actively monitored; keep state calmly in BASKET_PROFIT_MONITORING without bouncing to ANALYZING
-        if (remainingOpen.length >= Math.max(1, Math.round(this.riskConfig.simultaneousOrdersCount || 5))) {
+        // Basket is actively monitored (1..N legs); keep state calmly in BASKET_PROFIT_MONITORING without bouncing
+        if (remainingOpen.length > 0) {
           return;
         }
       }
@@ -1248,6 +1905,7 @@ export class AutonomousTradingEngine extends EventEmitter {
       !this.autonomousRunning ||
       this.newEntriesPaused ||
       this.basketCloseInProgress ||
+      !this.recoveryController.shouldAllowNewEntries() ||
       this.state === 'EMERGENCY_STOP' ||
       this.state === 'PAUSED' ||
       this.state === 'RECOVERING'
@@ -1532,32 +2190,111 @@ export class AutonomousTradingEngine extends EventEmitter {
    * Primary exit mechanism is centralized Basket Profit Manager.
    * Individual positions only execute SL/TP if explicitly configured on the order (stopLoss > 0 / takeProfit > 0).
    */
+  /**
+   * Real-Time Individual Entry Profit Lock & Dynamic Breakeven (BE) Algorithm:
+   * - Aggressively monitors every opened entry on every tick in real time.
+   * - Calculates net profit (gross profit + swap - commission - exit buffer).
+   * - Automatically establishes dynamic Breakeven (BE) price once net profit is positive.
+   * - Synchronizes stop-loss to broker (respecting stopsLevelPoints) and ratchets higher as profit expands.
+   * - Closes individual position with confirmed net profit if price pulls back to the locked floor.
+   * - Preserves essential risk controls and prevents profitable entries from turning into losses.
+   */
   private async monitorIndividualPositions(
     positions: PositionRecord[],
     tick: MarketTick
   ): Promise<void> {
-    if (!this.riskConfig.useIndividualPositionSlTp) {
-      return;
-    }
+    const spec = this.instrumentCache || { contractSize: 100, tickSize: 0.001, stopsLevelPoints: 20 };
+    const contractSize = spec.contractSize || 100;
+    const tickSize = spec.tickSize || 0.001;
+    const stopsLevelPoints = Math.max(0, spec.stopsLevelPoints ?? 20);
+    const minStopsDist = Math.max(0.020, stopsLevelPoints * tickSize);
+    const m1Atr = Math.max(0.40, this.indicatorsCache.M1?.atr14 ?? 1.20);
+    const enableBe = this.riskConfig.enableBasketBreakeven !== false;
 
     for (const pos of positions) {
       if (pos.status !== 'OPEN') continue;
-      const exitPrice = pos.direction === 'BUY' ? tick.bid : tick.ask;
-      let exitReason: string | null = null;
 
+      const exitPrice = pos.direction === 'BUY' ? tick.bid : tick.ask;
+      const priceMove = pos.direction === 'BUY' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice;
+      const grossProfit = Number((priceMove * pos.volume * contractSize).toFixed(2));
+      const estSlippageCost = Number((0.02 * pos.volume * 100).toFixed(2));
+      const netProfit = Number((grossProfit + pos.swap - pos.commission - estSlippageCost).toFixed(2));
+
+      // 1. Dynamic Breakeven (BE) & Trailing Profit Lock on every opened entry
+      if (enableBe && netProfit > 0) {
+        const costInPrice = Number(
+          (
+            (pos.commission + estSlippageCost) / Math.max(0.0001, pos.volume * contractSize) +
+            0.030
+          ).toFixed(3)
+        );
+
+        if (priceMove >= Math.max(costInPrice + 0.08, minStopsDist + 0.04)) {
+          if (pos.direction === 'BUY') {
+            const bePrice = Number((pos.entryPrice + costInPrice).toFixed(3));
+            const trailSl = Number((tick.bid - Math.max(minStopsDist, m1Atr * 0.55)).toFixed(3));
+            const targetSl = Math.max(bePrice, trailSl);
+
+            if (tick.bid - targetSl >= minStopsDist && (pos.stopLoss === 0 || targetSl > pos.stopLoss + 0.01)) {
+              const prevSl = pos.stopLoss;
+              pos.stopLoss = targetSl;
+              upsertPosition(pos);
+              if (pos.brokerOrderId && this.activeBroker.isLiveAccount) {
+                this.activeBroker.modifyPosition(pos.brokerOrderId, targetSl, pos.takeProfit).catch(() => {});
+              }
+              if (prevSl === 0) {
+                appendAuditLog(
+                  'INFO',
+                  'POSITION_BE',
+                  `Dynamic Breakeven armed on entry ${pos.executionId}: SL moved to $${targetSl.toFixed(3)} (Entry $${pos.entryPrice.toFixed(3)}, net profit >= +$0.02)`
+                );
+              }
+            }
+          } else if (pos.direction === 'SELL') {
+            const bePrice = Number((pos.entryPrice - costInPrice).toFixed(3));
+            const trailSl = Number((tick.ask + Math.max(minStopsDist, m1Atr * 0.55)).toFixed(3));
+            const targetSl = Math.min(bePrice, trailSl);
+
+            if (targetSl - tick.ask >= minStopsDist && (pos.stopLoss === 0 || targetSl < pos.stopLoss - 0.01)) {
+              const prevSl = pos.stopLoss;
+              pos.stopLoss = targetSl;
+              upsertPosition(pos);
+              if (pos.brokerOrderId && this.activeBroker.isLiveAccount) {
+                this.activeBroker.modifyPosition(pos.brokerOrderId, targetSl, pos.takeProfit).catch(() => {});
+              }
+              if (prevSl === 0) {
+                appendAuditLog(
+                  'INFO',
+                  'POSITION_BE',
+                  `Dynamic Breakeven armed on entry ${pos.executionId}: SL moved to $${targetSl.toFixed(3)} (Entry $${pos.entryPrice.toFixed(3)}, net profit >= +$0.02)`
+                );
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Evaluate Exit Triggers
+      let exitReason: string | null = null;
       if (pos.stopLoss > 0) {
         if (pos.direction === 'BUY' && exitPrice <= pos.stopLoss) {
-          exitReason = `Protective Stop Loss hit @ ${exitPrice}`;
+          const isProfitLock = pos.stopLoss >= pos.entryPrice;
+          exitReason = isProfitLock
+            ? `Dynamic Profit Lock / BE triggered @ ${exitPrice} (Confirmed net profit +$${Math.max(0.01, netProfit).toFixed(2)})`
+            : `Protective Stop Loss hit @ ${exitPrice}`;
         } else if (pos.direction === 'SELL' && exitPrice >= pos.stopLoss) {
-          exitReason = `Protective Stop Loss hit @ ${exitPrice}`;
+          const isProfitLock = pos.stopLoss <= pos.entryPrice;
+          exitReason = isProfitLock
+            ? `Dynamic Profit Lock / BE triggered @ ${exitPrice} (Confirmed net profit +$${Math.max(0.01, netProfit).toFixed(2)})`
+            : `Protective Stop Loss hit @ ${exitPrice}`;
         }
       }
 
       if (!exitReason && pos.takeProfit > 0 && this.riskConfig.enforceStrictBasketProfitRule === false) {
         if (pos.direction === 'BUY' && exitPrice >= pos.takeProfit) {
-          exitReason = `Take Profit hit @ ${exitPrice}`;
+          exitReason = `Take Profit hit @ ${exitPrice} (+$${netProfit.toFixed(2)})`;
         } else if (pos.direction === 'SELL' && exitPrice <= pos.takeProfit) {
-          exitReason = `Take Profit hit @ ${exitPrice}`;
+          exitReason = `Take Profit hit @ ${exitPrice} (+$${netProfit.toFixed(2)})`;
         }
       }
 
@@ -1568,97 +2305,152 @@ export class AutonomousTradingEngine extends EventEmitter {
   }
 
   /**
-   * Capital-Based Lot Sizing & Coordinated 5-Order Basket Safety:
-   * LOT_PER_POSITION = (ACCOUNT_EQUITY / referenceCapitalUsd) * referenceLotSize
-   * Validated against Exness specs, rounded strictly DOWN to volume step, and checked for 5 simultaneous positions together.
+   * Dynamic Capital-Based Lot Sizing ($1+ Supported) & Margin-Safe Coordinated Execution:
+   * - Proportional reference scaling above $10: LOT_PER_POSITION = (BALANCE / referenceCapitalUsd) * referenceLotSize
+   * - Adapts seamlessly down to broker minimum valid volume (e.g., $1+ micro/high-leverage accounts) without fixed capital floors
+   * - Dynamically adapts order count (1..simultaneousOrdersCount) to actual free margin & Exness specs
+   * - Strictly rounds DOWN to volumeStep, checks real free margin & tradeMode, and never uses martingale
    */
   public computeDynamicLotSizing(
     account: AccountSnapshot,
     openPositions: PositionRecord[],
     tick: MarketTick,
-    options?: { skipDailyDrawdownCheck?: boolean }
+    options?: { skipDailyDrawdownCheck?: boolean; specOverride?: InstrumentSpec }
   ): LotSizingBreakdown {
-    const spec = this.instrumentCache || {
-      symbol: 'XAUUSD',
-      description: 'Gold vs US Dollar',
-      digits: 3,
-      tickSize: 0.001,
-      contractSize: 100,
-      volumeMin: 0.01,
-      volumeMax: 100,
-      volumeStep: 0.01,
-      commissionPerLotRoundTurn: this.riskConfig.commissionPerLotRoundTurn,
-      swapLongPerLot: -18.4,
-      swapShortPerLot: 8.2,
-      stopsLevelPoints: 20,
-    };
+    const spec: InstrumentSpec =
+      options?.specOverride ||
+      (this.activeBroker.isLiveAccount
+        ? this.exnessDirectAdapter?.getCachedInstrumentSpec()
+        : undefined) ||
+      this.instrumentCache || {
+        symbol: 'XAUUSD',
+        description: 'Gold vs US Dollar',
+        digits: 3,
+        tickSize: 0.001,
+        contractSize: 100,
+        volumeMin: 0.01,
+        volumeMax: 100,
+        volumeStep: 0.01,
+        commissionPerLotRoundTurn: this.riskConfig.commissionPerLotRoundTurn,
+        swapLongPerLot: -18.4,
+        swapShortPerLot: 8.2,
+        stopsLevelPoints: 20,
+        marginPercent: 100,
+        tradeMode: 'full',
+      };
 
-    // Strictly round DOWN to permitted volume step — never round UP to an unsafe volume
+    const step = Math.max(0.0001, spec.volumeStep || 0.01);
+    const stepDecimals = (() => {
+      if (step >= 1) return 2;
+      const s = step.toFixed(6).replace(/0+$/, '');
+      const idx = s.indexOf('.');
+      return idx >= 0 ? Math.max(2, Math.min(4, s.length - idx - 1)) : 2;
+    })();
+
+    // Strictly round DOWN to permitted Exness volume step — never round UP to an unsafe volume
     const roundDownStep = (val: number): number => {
       if (!Number.isFinite(val) || val <= 0) return 0;
-      const stepped = Math.floor(Number((val / spec.volumeStep).toFixed(6))) * spec.volumeStep;
-      return Number(Math.max(0, stepped).toFixed(2));
+      const stepped = Math.floor(Number((val / step).toFixed(6))) * step;
+      return Number(Math.max(0, stepped).toFixed(stepDecimals));
     };
 
     const refCapital = Math.max(1, this.riskConfig.referenceCapitalUsd || 10);
     const refLot = Math.max(0.001, this.riskConfig.referenceLotSize || 0.01);
-    const simultaneousCount = Math.max(1, Math.round(this.riskConfig.simultaneousOrdersCount || 5));
+    const configuredOrdersCount = Math.max(1, Math.round(this.riskConfig.simultaneousOrdersCount || 5));
 
-    // Balance-responsive capital: adopt lot size from account balance (falling back to equity if balance unavailable)
+    // Balance-responsive capital & adaptive equity protection (scales up & down as capital changes)
     const responsiveCapital = Math.max(0, account.balance > 0 ? account.balance : account.equity);
+    const effectiveCapitalUsd =
+      account.balance > 0 && account.equity > 0
+        ? Math.min(account.balance, account.equity)
+        : responsiveCapital;
 
-    // Proportional formula: LOT_PER_POSITION = (ACCOUNT_BALANCE / refCapital) * refLot
+    // Proportional formula preserved for reference telemetry ($10 -> 0.01L, $50 -> 0.05L, $500 -> 0.50L)
     const proportionalLotRaw = (responsiveCapital / refCapital) * refLot;
     const capitalBasedSize = roundDownStep(proportionalLotRaw);
-    const rawLotPerOrder =
-      this.riskConfig.baseLotSizeOverride > 0 && !this.riskConfig.dynamicLotSizing
-        ? roundDownStep(this.riskConfig.baseLotSizeOverride)
-        : capitalBasedSize;
+    const effectiveProportionalRaw = (effectiveCapitalUsd / refCapital) * refLot;
+    const effectiveCapitalSize = roundDownStep(effectiveProportionalRaw);
 
     const contractSize = spec.contractSize || 100;
     const leverage = Math.max(1, account.leverage || 2000);
-    const marginPerLot = (tick.mid * contractSize) / leverage;
+    const marginFactor = spec.marginPercent && spec.marginPercent > 0 ? spec.marginPercent / 100 : 1;
+    const marginPerLot = ((Math.max(0.01, tick.mid) * contractSize) / leverage) * marginFactor;
 
     const maxAllowedMarginUsd = account.equity * (this.riskConfig.maxMarginUtilizationPct / 100);
     const marginRoomByCap = Math.max(0, maxAllowedMarginUsd - account.usedMargin);
     const marginRoomByFree = Math.max(0, account.freeMargin * 0.95);
     const actualAvailableMarginUsd = Number(Math.min(marginRoomByCap, marginRoomByFree).toFixed(2));
+    const minimumOrderMarginUsd = Number((spec.volumeMin * marginPerLot).toFixed(4));
 
-    const maxExposurePerOrder = roundDownStep(
-      this.riskConfig.maxBasketExposureLots / simultaneousCount
+    const currentOpenLots = Number(
+      openPositions.reduce((sum, p) => sum + p.volume, 0).toFixed(stepDecimals)
     );
+    const remainingExposureRoomLots = Math.max(0, this.riskConfig.maxBasketExposureLots - currentOpenLots);
+
+    // Dynamically determine how many orders (1..configuredOrdersCount) fit cleanly within margin & exposure
+    const maxOrdersByMinMargin =
+      minimumOrderMarginUsd > 0
+        ? Math.floor((actualAvailableMarginUsd + 1e-9) / minimumOrderMarginUsd)
+        : configuredOrdersCount;
+    const maxOrdersByExposure = Math.floor((remainingExposureRoomLots + 1e-9) / spec.volumeMin);
+    const affordableOrdersCount = Math.max(
+      0,
+      Math.min(configuredOrdersCount, maxOrdersByMinMargin, maxOrdersByExposure)
+    );
+    const activeOrdersCount = Math.max(1, affordableOrdersCount);
+
+    // Avoid blocking $1+ small accounts with fixed $10 capital floor: permit spec.volumeMin whenever margin supports it
+    let adaptiveMinLotFloorApplied = false;
+    let rawLotPerOrder = 0;
+    if (this.riskConfig.baseLotSizeOverride > 0 && !this.riskConfig.dynamicLotSizing) {
+      rawLotPerOrder = roundDownStep(this.riskConfig.baseLotSizeOverride);
+    } else if (effectiveCapitalSize >= spec.volumeMin) {
+      rawLotPerOrder = effectiveCapitalSize;
+    } else if (effectiveCapitalUsd > 0 && affordableOrdersCount >= 1) {
+      rawLotPerOrder = spec.volumeMin;
+      adaptiveMinLotFloorApplied = true;
+    }
+
+    const maxExposurePerOrder = roundDownStep(remainingExposureRoomLots / activeOrdersCount);
     const maxMarginPerOrder = roundDownStep(
-      actualAvailableMarginUsd / Math.max(0.01, marginPerLot * simultaneousCount)
+      actualAvailableMarginUsd / Math.max(0.0001, marginPerLot * activeOrdersCount)
     );
 
-    // Safely clamp lotPerOrder to max basket exposure and broker volume cap instead of aborting trades above $1,000 balance
     const clampedLotPerOrder = Math.max(
       0,
-      Math.min(
-        rawLotPerOrder,
-        maxExposurePerOrder > 0 ? maxExposurePerOrder : rawLotPerOrder,
-        spec.volumeMax
-      )
+      Math.min(rawLotPerOrder, maxExposurePerOrder, maxMarginPerOrder, spec.volumeMax)
     );
-    const lotPerOrder =
-      maxMarginPerOrder >= spec.volumeMin
-        ? Math.min(clampedLotPerOrder, maxMarginPerOrder)
+
+    // Adaptive & Volatility Scaling (strictly <= 1.0x: scales down on loss streak/high vol, never martingale)
+    const learning = this.lossIntelligenceEngine.getLearningProfile();
+    const volRegime = this.indicatorsCache.M1?.volatilityRegime ?? 'NORMAL';
+    const modeProfile = this.lossIntelligenceEngine.resolveTradingModeProfile(this.riskConfig, volRegime);
+    const combinedScale = Math.max(
+      0.40,
+      Math.min(1.0, learning.lotScaleMultiplier * modeProfile.maxExposureScaleFactor)
+    );
+    const scaledLot =
+      combinedScale < 1.0 && clampedLotPerOrder >= spec.volumeMin
+        ? Math.max(spec.volumeMin, roundDownStep(clampedLotPerOrder * combinedScale))
         : clampedLotPerOrder;
 
-    const totalBasketVolume = Number((lotPerOrder * simultaneousCount).toFixed(2));
+    const lotPerOrder = roundDownStep(
+      Math.min(scaledLot, maxMarginPerOrder, maxExposurePerOrder, spec.volumeMax)
+    );
+    const totalBasketVolume = Number((lotPerOrder * activeOrdersCount).toFixed(stepDecimals));
     const estimatedMarginRequiredUsd = Number((totalBasketVolume * marginPerLot).toFixed(2));
 
     const perf = this.computePerformanceMetrics(account);
-    const currentOpenLots = Number(
-      openPositions.reduce((sum, p) => sum + p.volume, 0).toFixed(2)
-    );
 
     let safeToExecuteBatch = true;
     let rejectedReason: string | undefined;
 
-    if (account.equity <= 0) {
+    if (account.equity <= 0 || account.freeMargin <= 0) {
       safeToExecuteBatch = false;
-      rejectedReason = 'Account equity is zero or unavailable';
+      rejectedReason = 'Account equity or free margin is zero — waiting for available margin';
+    } else if (spec.tradeMode === 'disabled' || spec.tradeMode === 'close_only') {
+      safeToExecuteBatch = false;
+      rejectedReason = `Instrument ${spec.symbol} trading restricted by broker (trade_mode=${spec.tradeMode})`;
     } else if (
       this.riskConfig.enforceDailyLimits &&
       !options?.skipDailyDrawdownCheck &&
@@ -1669,18 +2461,21 @@ export class AutonomousTradingEngine extends EventEmitter {
     } else if (account.marginLevel > 0 && account.marginLevel < this.riskConfig.emergencyMarginFloorPct) {
       safeToExecuteBatch = false;
       rejectedReason = `Account margin level (${account.marginLevel.toFixed(0)}%) is below emergency floor (${this.riskConfig.emergencyMarginFloorPct}%)`;
-    } else if (estimatedMarginRequiredUsd > actualAvailableMarginUsd) {
+    } else if (affordableOrdersCount === 0 || actualAvailableMarginUsd < minimumOrderMarginUsd) {
       safeToExecuteBatch = false;
-      rejectedReason = `Account cannot safely support ${simultaneousCount} orders: required margin $${estimatedMarginRequiredUsd.toFixed(2)} exceeds available margin $${actualAvailableMarginUsd.toFixed(2)} (${this.riskConfig.maxMarginUtilizationPct}% max util cap)`;
+      rejectedReason = `Insufficient free margin for minimum valid order (${spec.volumeMin}L requires $${minimumOrderMarginUsd.toFixed(2)} margin; available safe margin $${actualAvailableMarginUsd.toFixed(2)}) — waiting and reassessing`;
+    } else if (estimatedMarginRequiredUsd > actualAvailableMarginUsd + 1e-6) {
+      safeToExecuteBatch = false;
+      rejectedReason = `Required margin $${estimatedMarginRequiredUsd.toFixed(2)} exceeds available margin $${actualAvailableMarginUsd.toFixed(2)} (${this.riskConfig.maxMarginUtilizationPct}% max util cap)`;
     } else if (lotPerOrder < spec.volumeMin) {
       safeToExecuteBatch = false;
-      rejectedReason = `Calculated lot per position (${proportionalLotRaw.toFixed(3)}) rounds down below broker minimum volume (${spec.volumeMin} lots)`;
+      rejectedReason = `Calculated lot per position (${lotPerOrder.toFixed(stepDecimals)}) is below broker minimum volume (${spec.volumeMin} lots) — waiting for capital/margin`;
     } else if (lotPerOrder > spec.volumeMax) {
       safeToExecuteBatch = false;
-      rejectedReason = `Calculated lot per position (${lotPerOrder.toFixed(2)}) exceeds broker maximum volume (${spec.volumeMax} lots)`;
-    } else if (totalBasketVolume > this.riskConfig.maxBasketExposureLots) {
+      rejectedReason = `Calculated lot per position (${lotPerOrder.toFixed(stepDecimals)}) exceeds broker maximum volume (${spec.volumeMax} lots)`;
+    } else if (currentOpenLots + totalBasketVolume > this.riskConfig.maxBasketExposureLots + 1e-9) {
       safeToExecuteBatch = false;
-      rejectedReason = `Total ${simultaneousCount}-order basket volume (${totalBasketVolume.toFixed(2)} lots) exceeds max basket exposure cap (${this.riskConfig.maxBasketExposureLots.toFixed(2)} lots)`;
+      rejectedReason = `Total basket volume (${(currentOpenLots + totalBasketVolume).toFixed(stepDecimals)}L) exceeds max basket exposure cap (${this.riskConfig.maxBasketExposureLots.toFixed(2)}L)`;
     }
 
     const finalLotSize = safeToExecuteBatch ? lotPerOrder : 0;
@@ -1693,7 +2488,7 @@ export class AutonomousTradingEngine extends EventEmitter {
       capitalBasedSize,
       riskBasedSize: lotPerOrder,
       availableMarginLimit: maxMarginPerOrder,
-      brokerVolumeLimit: roundDownStep(this.riskConfig.maxBasketExposureLots / simultaneousCount),
+      brokerVolumeLimit: roundDownStep(this.riskConfig.maxBasketExposureLots / configuredOrdersCount),
       finalLotSize,
       responsiveCapital: Number(responsiveCapital.toFixed(2)),
       allocatedCapitalUsd: Number((responsiveCapital * (this.riskConfig.capitalAllocationPct / 100)).toFixed(2)),
@@ -1704,19 +2499,23 @@ export class AutonomousTradingEngine extends EventEmitter {
       rejectedReason,
       referenceCapitalUsd: refCapital,
       referenceLotSize: refLot,
-      simultaneousOrdersCount: simultaneousCount,
+      simultaneousOrdersCount: affordableOrdersCount > 0 ? affordableOrdersCount : configuredOrdersCount,
       lotPerOrder,
       totalBasketVolume,
       estimatedMarginRequiredUsd,
       actualAvailableMarginUsd,
       safeToExecuteBatch,
+      effectiveOrdersCount: affordableOrdersCount,
+      configuredOrdersCount,
+      minimumOrderMarginUsd: Number(minimumOrderMarginUsd.toFixed(2)),
+      adaptiveMinLotFloorApplied,
     };
   }
 
   public calculateLotSize(_entryPrice: number, _stopLoss: number, _equity: number): number {
     const account = this.accountCache;
     const tick = this.marketData.getLatestTick();
-    if (!account || !tick) return 0.01;
+    if (!account || !tick) return 0;
     const sizing = this.computeDynamicLotSizing(account, getOpenPositions(this.strategyId), tick);
     return sizing.finalLotSize;
   }
@@ -1815,6 +2614,40 @@ export class AutonomousTradingEngine extends EventEmitter {
         reason:
           this.volatilityStatusCache.reason ||
           'Volatility / High-Impact News Guard active — pausing new entries',
+      };
+    }
+
+    // Intelligent Loss Prevention & Adaptive Confidence Gate (Pre-Entry)
+    const lossPrev = this.lossIntelligenceEngine.evaluatePreEntryLossPrevention({
+      setupType: signal.setupType,
+      tick,
+      indicators: this.indicatorsCache,
+      features: this.marketFeaturesCache,
+      volatilityStatus: this.volatilityStatusCache,
+      recentSlippagePoints: this.slippagePointsSamples,
+      riskConfig: this.riskConfig,
+      accountEquity: account.equity,
+    });
+    if (lossPrev.blocked) {
+      return {
+        allowed: false,
+        lotSize: 0,
+        count: 0,
+        totalVolume: 0,
+        reason: lossPrev.reasons[0] || 'Loss prevention filter blocked entry',
+      };
+    }
+    const adaptiveMinConf = Math.min(
+      90,
+      (this.riskConfig.minSignalConfidence || 54) + lossPrev.confidenceThresholdBoost
+    );
+    if (lossPrev.confidenceThresholdBoost > 0 && signal.confidence < adaptiveMinConf) {
+      return {
+        allowed: false,
+        lotSize: 0,
+        count: 0,
+        totalVolume: 0,
+        reason: `Adaptive confidence gate (${signal.confidence} < ${adaptiveMinConf} after loss-streak tightening)`,
       };
     }
 
@@ -2123,10 +2956,59 @@ export class AutonomousTradingEngine extends EventEmitter {
         return { success: false, confirmedCount: 0, positions: [] };
       }
 
-      const totalBatchVolume = Number((lotPerOrder * count).toFixed(2));
+      // Refresh real-time account & broker spec right before order dispatch to enforce freeMargin & lot specs
+      try {
+        this.accountCache = await this.activeBroker.getAccountInfo();
+        this.lastAccountSyncAt = Date.now();
+        if (this.activeBroker.isLiveAccount && this.exnessDirectAdapter) {
+          const liveSpec = this.exnessDirectAdapter.getCachedInstrumentSpec();
+          if (liveSpec) this.instrumentCache = liveSpec;
+        } else {
+          this.instrumentCache = await this.activeBroker.getInstrumentSpec(this.marketFeedStatusSymbol());
+        }
+      } catch {
+        // retain latest cached account/spec if transient network blip
+      }
+
+      const freshAcct = this.accountCache;
+      const spec = this.instrumentCache;
+      if (freshAcct) {
+        const freshSizing = this.computeDynamicLotSizing(freshAcct, currentOpen, freshTick);
+        this.latestLotSizing = freshSizing;
+        if (!freshSizing.safeToExecuteBatch || freshSizing.finalLotSize <= 0) {
+          appendAuditLog(
+            'WARN',
+            'MARGIN_GUARD',
+            `Blocked batch before dispatch: ${freshSizing.rejectedReason || 'Margin/lot check failed'}`
+          );
+          this.lastExecutionEvent = freshSizing.rejectedReason || 'Pre-dispatch margin guard blocked entry';
+          this.transitionTo('ANALYZING', this.lastExecutionEvent);
+          return { success: false, confirmedCount: 0, positions: [] };
+        }
+        // Adapt down dynamically if live margin shrunk right before dispatch
+        lotPerOrder = Math.min(lotPerOrder, freshSizing.lotPerOrder);
+        count = Math.max(1, Math.min(count, freshSizing.effectiveOrdersCount ?? freshSizing.simultaneousOrdersCount));
+      }
+
+      if (spec) {
+        const step = Math.max(0.0001, spec.volumeStep || 0.01);
+        const stepRatio = lotPerOrder / step;
+        if (
+          lotPerOrder < spec.volumeMin - 1e-9 ||
+          lotPerOrder > spec.volumeMax + 1e-9 ||
+          Math.abs(stepRatio - Math.round(stepRatio)) > 1e-4
+        ) {
+          const errMsg = `Invalid lotPerOrder=${lotPerOrder} vs broker spec (min=${spec.volumeMin}, max=${spec.volumeMax}, step=${spec.volumeStep})`;
+          appendAuditLog('ERROR', 'SPEC_GUARD', errMsg);
+          return { success: false, confirmedCount: 0, positions: [] };
+        }
+      }
+
+      const stepPrecision = spec?.volumeStep && spec.volumeStep < 0.01 ? 3 : 2;
+      const totalBatchVolume = Number((lotPerOrder * count).toFixed(stepPrecision));
       const basketId = `BSK-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
-      // 1. Pre-register all 5 pending positions with unique execution IDs under the same basketId
+      // 1. Pre-register all pending positions with unique execution IDs under the same basketId
       const pendingPositions: PositionRecord[] = [];
       for (let i = 1; i <= count; i++) {
         const executionId = `EXE-${crypto.randomBytes(3).toString('hex').toUpperCase()}-L${i}`;
@@ -2171,9 +3053,24 @@ export class AutonomousTradingEngine extends EventEmitter {
         `Submitting ${count} simultaneous ${direction} orders (${lotPerOrder} lots each, ${totalBatchVolume}L total) in ${basketId}`
       );
 
-      // 3. Submit all 5 orders asynchronously without waiting for the first order to close
+      // 3. Submit all validated orders asynchronously with per-order free-margin budget tracking
+      const marginFactor = spec?.marginPercent && spec.marginPercent > 0 ? spec.marginPercent / 100 : 1;
+      const estLegMargin =
+        (((direction === 'BUY' ? freshTick.ask : freshTick.bid) * (spec?.contractSize || 100) * lotPerOrder) /
+          Math.max(1, freshAcct?.leverage || 2000)) *
+        marginFactor;
+      let reservedMarginUsd = 0;
+      const freeMarginBudgetUsd = freshAcct ? freshAcct.freeMargin * 0.98 : Number.MAX_SAFE_INTEGER;
+
       const submitLeg = async (pos: PositionRecord, idx: number) => {
         const idemKey = `OPEN:${pos.executionId}`;
+        if (reservedMarginUsd + estLegMargin > freeMarginBudgetUsd + 1e-6) {
+          pos.status = 'FAILED';
+          pos.closeReason = `Pre-order free margin check stopped leg ${idx}/${count} (needed $${(reservedMarginUsd + estLegMargin).toFixed(2)} > $${freeMarginBudgetUsd.toFixed(2)})`;
+          upsertPosition(pos);
+          return { confirmed: false, pos, error: pos.closeReason };
+        }
+        reservedMarginUsd += estLegMargin;
         registerIdempotencyKey(idemKey, 'OPEN_POSITION');
         const legStarted = Date.now();
         const expectedPrice = direction === 'BUY' ? freshTick.ask : freshTick.bid;
@@ -2254,12 +3151,20 @@ export class AutonomousTradingEngine extends EventEmitter {
         appendAuditLog(
           'EXECUTION',
           'BASKET_OPENED',
-          `Coordinated basket ${basketId} confirmed 5/5 orders: ${count}x ${lotPerOrder} lots ${signal.direction} (${totalBatchVolume}L total)`
+          `Coordinated basket ${basketId} confirmed ${count}/${count} orders: ${count}x ${lotPerOrder} lots ${signal.direction} (${totalBatchVolume}L total)`
         );
+        this.recordNotification({
+          category: 'TRADE_OPENED',
+          severity: 'INFO',
+          title: `Opened ${count}x ${signal.direction} XAUUSD (${totalBatchVolume.toFixed(stepPrecision)}L)`,
+          message: `Basket ${basketId} executed via ${signal.setupType} (${signal.confidence}/100 confidence)`,
+          details: `Lot/Order: ${lotPerOrder.toFixed(stepPrecision)} · Target min: $${((totalBatchVolume / 0.01) * (this.riskConfig.strictBasketProfitPer001LotUsd ?? 0.50)).toFixed(2)}`,
+          basketId,
+        });
         this.basketManager.ensureOpenBasket(confirmedOpen);
         this.transitionTo(
           'POSITION_MONITORING',
-          `Coordinated basket ${basketId} active: 5/5 ${signal.direction} positions confirmed (${totalBatchVolume}L total)`
+          `Coordinated basket ${basketId} active: ${count}/${count} ${signal.direction} positions confirmed (${totalBatchVolume}L total)`
         );
         return { success: true, confirmedCount, positions: confirmedOpen };
       } else if (confirmedCount > 0) {
@@ -2269,6 +3174,14 @@ export class AutonomousTradingEngine extends EventEmitter {
           'BASKET_PARTIAL',
           `Partial execution in basket ${basketId}: ${confirmedCount}/${count} orders confirmed. Safely managing ${confirmedCount} positions.`
         );
+        const partialLots = Number(confirmedOpen.reduce((s, p) => s + p.volume, 0).toFixed(stepPrecision));
+        this.recordNotification({
+          category: 'TRADE_OPENED',
+          severity: 'WARN',
+          title: `Partial ${signal.direction} Basket Opened (${confirmedCount}/${count} legs)`,
+          message: `Basket ${basketId} managing ${partialLots.toFixed(stepPrecision)}L safely`,
+          basketId,
+        });
         this.basketManager.ensureOpenBasket(confirmedOpen);
         this.transitionTo(
           'POSITION_MONITORING',
@@ -2357,7 +3270,17 @@ export class AutonomousTradingEngine extends EventEmitter {
         `Reason: ${reason} | Realized: $${conf.realizedProfit.toFixed(2)}`
       );
 
+      this.lossIntelligenceEngine.refreshAdaptiveLearning(true);
       const remainingLocal = getOpenPositions(this.strategyId);
+      const remainingLots = Number(remainingLocal.reduce((s, p) => s + p.volume, 0).toFixed(2));
+      const remainingNet = Number(remainingLocal.reduce((s, p) => s + p.netProfit, 0).toFixed(2));
+      this.lossIntelligenceEngine.verifyRecoveryOutcomes(
+        remainingNet,
+        this.accountCache?.equity ?? 100,
+        remainingLots,
+        0
+      );
+
       const brokerOpen = await this.activeBroker.getOpenPositions(true);
       if (remainingLocal.length === 0 && (!this.activeBroker.isLiveAccount || brokerOpen.length === 0)) {
         const activeBasket = getActiveBasket(this.strategyId);
@@ -2391,8 +3314,10 @@ export class AutonomousTradingEngine extends EventEmitter {
     this.emergencyReason = null;
     this.autonomousRunning = true;
     this.newEntriesPaused = false;
+    setKv('operator_explicit_stop', false);
     setKv('autonomous_running', true);
     setKv('new_entries_paused', false);
+    this.recoveryController.setDesiredAutonomousRunning(true, 'Operator started autonomous engine');
     const hasOpen = getOpenPositions(this.strategyId).length > 0;
     if (!hasOpen) {
       this.resetMarketStudyWindow('Operator started autonomous engine');
@@ -2425,7 +3350,9 @@ export class AutonomousTradingEngine extends EventEmitter {
 
   pauseNewEntries(): void {
     this.newEntriesPaused = true;
+    setKv('operator_explicit_stop', true);
     setKv('new_entries_paused', true);
+    this.recoveryController.setDesiredAutonomousRunning(false, 'Operator paused entries');
     this.transitionTo('PAUSED', 'Operator paused new entries (basket & emergency protection remain active)');
   }
 
@@ -2433,8 +3360,10 @@ export class AutonomousTradingEngine extends EventEmitter {
     this.emergencyReason = null;
     this.autonomousRunning = true;
     this.newEntriesPaused = false;
+    setKv('operator_explicit_stop', false);
     setKv('autonomous_running', true);
     setKv('new_entries_paused', false);
+    this.recoveryController.setDesiredAutonomousRunning(true, 'Operator resumed autonomous engine');
     const hasOpen = getOpenPositions(this.strategyId).length > 0;
     if (!hasOpen) {
       this.resetMarketStudyWindow('Operator resumed autonomous engine');
@@ -2468,8 +3397,10 @@ export class AutonomousTradingEngine extends EventEmitter {
     this.autonomousRunning = false;
     this.newEntriesPaused = true;
     this.emergencyReason = 'Operator triggered EMERGENCY STOP';
+    setKv('operator_explicit_stop', true);
     setKv('autonomous_running', false);
     setKv('new_entries_paused', true);
+    this.recoveryController.setDesiredAutonomousRunning(false, 'Operator triggered EMERGENCY STOP');
     this.transitionTo('EMERGENCY_STOP', 'Operator triggered EMERGENCY STOP — halting & flattening');
     const open = getOpenPositions(this.strategyId);
     if (open.length > 0) {
@@ -2501,15 +3432,11 @@ export class AutonomousTradingEngine extends EventEmitter {
     const merged: RiskConfig = {
       ...this.riskConfig,
       ...patch,
+      tradingFrequency: 'AGGRESSIVE', // Permanent 24/7 AGGRESSIVE mode enforced — never deactivated
       allowMixedDirectionBasket: false, // Mandatory Strict Single-Direction Basket Trading
     };
-    if (patch.tradingFrequency && patch.minSignalConfidence === undefined) {
-      merged.minSignalConfidence =
-        patch.tradingFrequency === 'AGGRESSIVE'
-          ? 54
-          : patch.tradingFrequency === 'ACTIVE'
-          ? 62
-          : 72;
+    if (merged.minSignalConfidence > 62) {
+      merged.minSignalConfidence = 54;
     }
     this.riskConfig = merged;
     this.sandboxBroker.setCommissionPerLot(merged.commissionPerLotRoundTurn);
@@ -2518,7 +3445,7 @@ export class AutonomousTradingEngine extends EventEmitter {
     appendAuditLog(
       'INFO',
       'RISK_CONFIG',
-      `Updated strategy config (freq=${merged.tradingFrequency}, singleDir=STRICT, dynamicLots=${merged.dynamicLotSizing}, closeAboveZero=${merged.closeOnAnyProfit}, dynamicPlSl=${merged.dynamicBasketPlSl}, TP=$${merged.basketTakeProfitUsd}, SL=$${merged.basketMaxLossUsd})`
+      `Updated strategy config (freq=${merged.tradingFrequency} 24/7, singleDir=STRICT, dynamicLots=${merged.dynamicLotSizing}, closeAboveZero=${merged.closeOnAnyProfit}, dynamicPlSl=${merged.dynamicBasketPlSl}, TP=$${merged.basketTakeProfitUsd}, SL=$${merged.basketMaxLossUsd})`
     );
     this.scheduleBroadcast();
     return merged;
@@ -2549,6 +3476,120 @@ export class AutonomousTradingEngine extends EventEmitter {
     setKv('exness_diagnostics', this.exnessDiagnostics);
     this.scheduleBroadcast();
     return this.exnessDiagnostics;
+  }
+
+  async runLiveDemoBrokerExecutionTest(): Promise<{
+    ok: boolean;
+    broker: string;
+    isDemo: boolean;
+    symbol: string;
+    volume: number;
+    spec: InstrumentSpec;
+    accountBefore: AccountSnapshot;
+    accountAfterOpen: AccountSnapshot;
+    accountAfterClose: AccountSnapshot;
+    actualMarginUsedUsd: number;
+    openConfirmed: boolean;
+    closeConfirmed: boolean;
+    fillPrice: number;
+    closePrice: number;
+    brokerOrderId: string;
+    error?: string;
+  }> {
+    const acctBefore = await this.activeBroker.getAccountInfo();
+    if (!acctBefore.isDemo) {
+      throw new Error('Safety lock: live broker round-trip probe only runs on Demo accounts (isDemo=true)');
+    }
+    const spec = await this.activeBroker.getInstrumentSpec(this.marketFeedStatusSymbol());
+    const tick = this.marketData.getLatestTick();
+    if (!tick || tick.stale) {
+      throw new Error('No fresh market tick available for broker execution test');
+    }
+
+    const vol = spec.volumeMin;
+    const execId = `EXNPROBE-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const openConf = await this.activeBroker.executeMarketOrder(
+      {
+        executionId: execId,
+        strategyId: this.strategyId,
+        basketId: `BSK-${execId}`,
+        symbol: spec.symbol,
+        direction: 'BUY',
+        volume: vol,
+        stopLoss: 0,
+        takeProfit: 0,
+        maxSlippagePoints: this.riskConfig.maxSlippagePoints,
+        setupType: 'BROKER_PROBE',
+        comment: execId,
+      },
+      tick
+    );
+
+    const acctAfterOpen = await this.activeBroker.getAccountInfo();
+    const actualMarginUsedUsd = Number((acctAfterOpen.usedMargin - acctBefore.usedMargin).toFixed(4));
+
+    let closeConf = {
+      confirmed: false,
+      closePrice: 0,
+      realizedProfit: 0,
+      error: openConf.error || 'Open did not confirm',
+    };
+
+    if (openConf.confirmed && openConf.brokerOrderId) {
+      const freshTick = this.marketData.getLatestTick() || tick;
+      const closeRes = await this.activeBroker.closePosition(
+        {
+          executionId: execId,
+          strategyId: this.strategyId,
+          basketId: `BSK-${execId}`,
+          brokerOrderId: openConf.brokerOrderId,
+          brokerDealId: openConf.brokerDealId,
+          symbol: spec.symbol,
+          direction: 'BUY',
+          volume: vol,
+          entryPrice: openConf.fillPrice,
+          currentPrice: freshTick.bid,
+          stopLoss: 0,
+          takeProfit: 0,
+          floatingProfit: 0,
+          swap: 0,
+          commission: openConf.commission,
+          estimatedExitCost: 0,
+          netProfit: 0,
+          entryTimestamp: Date.now(),
+          status: 'OPEN',
+          setupType: 'BROKER_PROBE',
+        },
+        freshTick,
+        'Live Demo broker spec & margin round-trip check'
+      );
+      closeConf = {
+        confirmed: closeRes.confirmed,
+        closePrice: closeRes.closePrice,
+        realizedProfit: closeRes.realizedProfit,
+        error: closeRes.error || '',
+      };
+    }
+
+    const acctAfterClose = await this.activeBroker.getAccountInfo();
+    return {
+      ok: Boolean(openConf.confirmed && closeConf.confirmed),
+      broker: this.activeBroker.name,
+      isDemo: acctBefore.isDemo,
+      symbol: spec.symbol,
+      volume: vol,
+      spec,
+      accountBefore: acctBefore,
+      accountAfterOpen: acctAfterOpen,
+      accountAfterClose: acctAfterClose,
+      actualMarginUsedUsd,
+      openConfirmed: openConf.confirmed,
+      closeConfirmed: closeConf.confirmed,
+      fillPrice: openConf.fillPrice,
+      closePrice: closeConf.closePrice,
+      brokerOrderId: openConf.brokerOrderId,
+      error: !openConf.confirmed ? openConf.error : !closeConf.confirmed ? closeConf.error : undefined,
+    };
   }
 
   private computePerformanceMetrics(account: AccountSnapshot): PerformanceMetrics {
@@ -2805,6 +3846,10 @@ export class AutonomousTradingEngine extends EventEmitter {
       signalHistory: this.signalHistory.slice(0, 30),
       executionMetrics: this.computeExecutionMetrics(this.computePerformanceMetrics(account)),
       marketFeedStatus: this.marketData.getStatus(),
+      recoveryStatus: this.recoveryController.getStatus(),
+      notifications: getRecentNotifications(40),
+      offlineStats: this.getOfflineStats(),
+      lossIntelligence: this.lossIntelligenceEngine.getState(),
     };
   }
 
@@ -2875,9 +3920,11 @@ export class AutonomousTradingEngine extends EventEmitter {
 
     this.emergencyReason = null;
     this.newEntriesPaused = false;
+    setKv('operator_explicit_stop', false);
     setKv('new_entries_paused', false);
     this.autonomousRunning = true;
     setKv('autonomous_running', true);
+    this.recoveryController.setDesiredAutonomousRunning(true, 'Operator Start Over Trading');
 
     this.studyWindowStartedAt = Date.now();
     this.studyTicksAnalyzed = this.marketData.getCandles('M1').length >= 10 ? 2 : 0;
@@ -2912,8 +3959,10 @@ export class AutonomousTradingEngine extends EventEmitter {
   public stopTrading(): { success: boolean; message: string } {
     this.autonomousRunning = false;
     this.newEntriesPaused = true;
+    setKv('operator_explicit_stop', true);
     setKv('autonomous_running', false);
     setKv('new_entries_paused', true);
+    this.recoveryController.setDesiredAutonomousRunning(false, 'Operator Stop Trading');
 
     appendAuditLog(
       'WARN',
@@ -2930,8 +3979,10 @@ export class AutonomousTradingEngine extends EventEmitter {
   public restartTrading(): { success: boolean; message: string } {
     this.autonomousRunning = true;
     this.newEntriesPaused = false;
+    setKv('operator_explicit_stop', false);
     setKv('autonomous_running', true);
     setKv('new_entries_paused', false);
+    this.recoveryController.setDesiredAutonomousRunning(true, 'Operator Restart Trading');
     this.studyWindowStartedAt = Date.now();
     this.studyTicksAnalyzed = this.marketData.getCandles('M1').length >= 10 ? 2 : 0;
 

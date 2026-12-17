@@ -6,7 +6,14 @@ import type {
   BasketRecord,
   Candle,
   EngineState,
+  NotificationEntry,
   PositionRecord,
+  RecoveryActionVerification,
+  RecoveryState,
+  RecoveryTransitionEntry,
+  RecoveryVerificationOutcome,
+  LossRecoveryActionType,
+  MarketLossClassification,
   RiskConfig,
   StateTransitionEntry,
   Timeframe,
@@ -139,6 +146,14 @@ db.exec(`
     timestamp INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS recovery_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_state TEXT NOT NULL,
+    to_state TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    timestamp INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp INTEGER NOT NULL,
@@ -164,6 +179,39 @@ db.exec(`
     duration_ms INTEGER NOT NULL,
     executed_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    details TEXT,
+    profit_usd REAL,
+    basket_id TEXT,
+    offline_generated INTEGER NOT NULL DEFAULT 0,
+    timestamp INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_notifications_ts ON notifications(timestamp);
+
+  CREATE TABLE IF NOT EXISTS recovery_verifications (
+    id TEXT PRIMARY KEY,
+    action TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    trigger_net_profit REAL NOT NULL,
+    trigger_equity REAL NOT NULL,
+    trigger_lots REAL NOT NULL,
+    post_net_profit REAL,
+    post_equity REAL,
+    post_lots REAL,
+    outcome TEXT NOT NULL,
+    verified_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_recovery_verifications_ts ON recovery_verifications(created_at);
 `);
 
 for (const ddl of [
@@ -718,6 +766,29 @@ export function getRecentStateTransitions(limit = 40): StateTransitionEntry[] {
   }));
 }
 
+export function logRecoveryTransition(
+  fromState: RecoveryState,
+  toState: RecoveryState,
+  reason: string
+): void {
+  db.prepare(
+    `INSERT INTO recovery_transitions (from_state, to_state, reason, timestamp) VALUES (?, ?, ?, ?)`
+  ).run(fromState, toState, reason, Date.now());
+}
+
+export function getRecentRecoveryTransitions(limit = 30): RecoveryTransitionEntry[] {
+  const rows = db
+    .prepare(`SELECT * FROM recovery_transitions ORDER BY id DESC LIMIT ?`)
+    .all(limit) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: Number(r.id),
+    fromState: r.from_state as RecoveryState,
+    toState: r.to_state as RecoveryState,
+    reason: String(r.reason),
+    timestamp: Number(r.timestamp),
+  }));
+}
+
 export function appendAuditLog(
   level: AuditLogEntry['level'],
   category: string,
@@ -777,6 +848,67 @@ export function getVerificationResults(): VerificationTestResult[] {
   }));
 }
 
+function mapNotificationRow(r: Record<string, unknown>): NotificationEntry {
+  return {
+    id: Number(r.id),
+    category: r.category as NotificationEntry['category'],
+    severity: r.severity as NotificationEntry['severity'],
+    title: String(r.title),
+    message: String(r.message),
+    details: r.details ? String(r.details) : undefined,
+    profitUsd: r.profit_usd !== null && r.profit_usd !== undefined ? Number(r.profit_usd) : null,
+    basketId: r.basket_id ? String(r.basket_id) : null,
+    offlineGenerated: Number(r.offline_generated || 0) === 1,
+    timestamp: Number(r.timestamp),
+  };
+}
+
+export function appendNotification(entry: Omit<NotificationEntry, 'id'>): NotificationEntry {
+  const res = db
+    .prepare(
+      `INSERT INTO notifications (
+        category, severity, title, message, details, profit_usd, basket_id, offline_generated, timestamp
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      entry.category,
+      entry.severity,
+      entry.title,
+      entry.message,
+      entry.details ?? null,
+      entry.profitUsd ?? null,
+      entry.basketId ?? null,
+      entry.offlineGenerated ? 1 : 0,
+      entry.timestamp
+    );
+
+  // Retain latest 500 notifications cleanly in SQLite
+  db.exec(
+    `DELETE FROM notifications WHERE id NOT IN (SELECT id FROM notifications ORDER BY id DESC LIMIT 500)`
+  );
+
+  return {
+    ...entry,
+    id: Number(res.lastInsertRowid),
+  };
+}
+
+export function getNotificationsSince(sinceMs: number, limit = 50): NotificationEntry[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM notifications WHERE timestamp > ? ORDER BY timestamp DESC, id DESC LIMIT ?`
+    )
+    .all(sinceMs, limit) as Record<string, unknown>[];
+  return rows.map(mapNotificationRow);
+}
+
+export function getRecentNotifications(limit = 40): NotificationEntry[] {
+  const rows = db
+    .prepare(`SELECT * FROM notifications ORDER BY id DESC LIMIT ?`)
+    .all(limit) as Record<string, unknown>[];
+  return rows.map(mapNotificationRow);
+}
+
 export function clearSandboxTradingData(): void {
   db.exec(`
     DELETE FROM positions;
@@ -792,3 +924,69 @@ export function clearStrategyTradingData(strategyId: string): void {
     `DELETE FROM idempotency_keys WHERE idem_key LIKE '%TEST%' OR idem_key LIKE '%BSK-T%' OR idem_key LIKE '%VER3%'`
   ).run();
 }
+
+export function cleanupVerificationNotifications(): void {
+  db.prepare(
+    `DELETE FROM notifications WHERE basket_id IN ('BSK-VER39', 'BSK-VER40') OR title = 'Offline Recovery Complete Test'`
+  ).run();
+}
+
+export function upsertRecoveryVerification(rec: RecoveryActionVerification): void {
+  db.prepare(
+    `INSERT INTO recovery_verifications (
+      id, action, classification, reason, trigger_net_profit, trigger_equity, trigger_lots,
+      post_net_profit, post_equity, post_lots, outcome, verified_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      post_net_profit = excluded.post_net_profit,
+      post_equity = excluded.post_equity,
+      post_lots = excluded.post_lots,
+      outcome = excluded.outcome,
+      verified_at = excluded.verified_at`
+  ).run(
+    rec.id,
+    rec.action,
+    rec.classification,
+    rec.reason,
+    rec.triggerNetProfitUsd,
+    rec.triggerEquityUsd,
+    rec.triggerExposureLots,
+    rec.postActionNetProfitUsd ?? null,
+    rec.postActionEquityUsd ?? null,
+    rec.postActionExposureLots ?? null,
+    rec.outcome,
+    rec.verifiedAt ?? null,
+    rec.createdAt
+  );
+}
+
+export function getRecentRecoveryVerifications(limit = 30): RecoveryActionVerification[] {
+  const rows = db
+    .prepare(`SELECT * FROM recovery_verifications ORDER BY created_at DESC LIMIT ?`)
+    .all(limit) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    action: r.action as LossRecoveryActionType,
+    classification: r.classification as MarketLossClassification,
+    reason: String(r.reason),
+    triggerNetProfitUsd: Number(r.trigger_net_profit),
+    triggerEquityUsd: Number(r.trigger_equity),
+    triggerExposureLots: Number(r.trigger_lots),
+    postActionNetProfitUsd:
+      r.post_net_profit !== null && r.post_net_profit !== undefined
+        ? Number(r.post_net_profit)
+        : null,
+    postActionEquityUsd:
+      r.post_equity !== null && r.post_equity !== undefined ? Number(r.post_equity) : null,
+    postActionExposureLots:
+      r.post_lots !== null && r.post_lots !== undefined ? Number(r.post_lots) : null,
+    outcome: r.outcome as RecoveryVerificationOutcome,
+    verifiedAt: r.verified_at !== null && r.verified_at !== undefined ? Number(r.verified_at) : null,
+    createdAt: Number(r.created_at),
+  }));
+}
+
+export function cleanupVerificationRecoveryRecords(): void {
+  db.prepare(`DELETE FROM recovery_verifications WHERE id LIKE 'VER-%'`).run();
+}
+
